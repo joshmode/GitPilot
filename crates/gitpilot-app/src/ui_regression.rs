@@ -184,7 +184,7 @@ fn run_shell_frame(
                             .id_salt("layout_content_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let back = components::button(ui, tokens, "← Back");
+                                let back = components::button(ui, tokens, "Back");
                                 interactive_rects.push(back.rect);
                                 let wrapped = components::wrapped_text(
                                     ui,
@@ -239,7 +239,7 @@ fn run_shell_frame(
                                     let inspect =
                                         components::primary_button(ui, tokens, "Inspect changes");
                                     interactive_rects.push(inspect.rect);
-                                    let checks = components::button(ui, tokens, "View checks →");
+                                    let checks = components::button(ui, tokens, "View checks ->");
                                     interactive_rects.push(checks.rect);
                                 });
                         },
@@ -614,6 +614,291 @@ async fn queue_ui_refresh_after_selection_removal_selects_nearest_visible_row() 
     let selected = state.selected_key.clone().unwrap();
     assert_ne!(selected, removed);
     assert!(visible.iter().any(|row| row.key == selected));
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_layout_modal_scroll_reaches_confirmation_at_140_percent() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let tokens = Tokens::for_theme(Theme::Dark, 1.4, "comfortable");
+    let ctx = egui::Context::default();
+    theme::install(&ctx, Theme::Dark, 1.4, "comfortable");
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1060.0, 680.0));
+    let button_rect: Rc<RefCell<Option<Rect>>> = Rc::new(RefCell::new(None));
+    let button_clone = Rc::clone(&button_rect);
+    let frame = |raw: egui::RawInput| {
+        let _ = ctx.run(raw, |ctx| {
+            components::centered_modal(ctx, &tokens, 560.0, |ui| {
+                ui.label("Submit GitHub review");
+                ui.add_space(900.0 * tokens.scale);
+                let response = components::primary_button(ui, &tokens, "Confirm");
+                *button_clone.borrow_mut() = Some(response.rect);
+            });
+        });
+    };
+    frame(egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    });
+    let initial = button_rect.borrow().expect("confirmation button rendered");
+    assert!(screen.contains_rect(initial) || initial.max.y > screen.max.y);
+    // Point inside the modal viewport and wheel down; the oversized content
+    // must scroll until the confirmation control is within the window.
+    let mut moved = false;
+    for _ in 0..8 {
+        frame(egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(screen.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -600.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        });
+        let current = button_rect.borrow().expect("button rendered");
+        if screen.contains_rect(current) {
+            moved = true;
+            break;
+        }
+    }
+    assert!(
+        moved,
+        "confirmation control must be reachable by scrolling at 1060x680 / 140%"
+    );
+}
+
+#[tokio::test]
+async fn native_layout_fresh_offline_profile_walkthrough_all_destinations() {
+    use crate::screens;
+    let dir = std::env::temp_dir().join(format!("gitpilot-walk-{}", uuid::Uuid::new_v4()));
+    let creds = std::sync::Arc::new(gitpilot_core::credentials::MemoryStore::new());
+    // demo_default=false models a fresh profile with demo data unavailable
+    // (equivalent to GITPILOT_DEMO=0 for seeding).
+    let service = std::sync::Arc::new(
+        gitpilot_core::AppService::open(dir.clone(), creds, false)
+            .await
+            .unwrap(),
+    );
+    let bootstrap = service.bootstrap().await.unwrap();
+    assert!(bootstrap.repositories.is_empty());
+    assert!(!bootstrap.demo_seeded);
+    let permissions_before = service.store.load_permissions().await.unwrap();
+    let providers_before = service.store.providers().await.unwrap();
+
+    // Setup: choose Continue offline, completion persists without seeding or
+    // changing permissions/providers.
+    let mut state = UiState::from_bootstrap(bootstrap);
+    state.screen = crate::nav::Screen::Onboarding;
+    let next = crate::screens::setup::settings_for_entry(state.bootstrap.settings.clone());
+    service.save_settings(&next).await.unwrap();
+    assert!(crate::screens::setup::apply_setup_save(Ok(()), &mut state));
+    assert!(state.bootstrap.settings.onboarding_complete);
+    assert!(state.bootstrap.repositories.is_empty());
+    assert_eq!(
+        service.store.load_permissions().await.unwrap(),
+        permissions_before
+    );
+    let providers_after = service.store.providers().await.unwrap();
+    assert_eq!(providers_after.len(), providers_before.len());
+    for (a, b) in providers_before.iter().zip(providers_after.iter()) {
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.enabled, b.enabled);
+        assert_eq!(a.has_credential, b.has_credential);
+    }
+
+    // Board/list fixture: read-only, same cached items once each.
+    let now = chrono::Utc::now();
+    service
+        .store
+        .upsert_account(&gitpilot_core::Account {
+            id: "acct".into(),
+            login: "acme".into(),
+            host: "github.com".into(),
+            avatar_url: None,
+            connected_at: now,
+            last_validated_at: None,
+        })
+        .await
+        .unwrap();
+    let project = gitpilot_core::GitHubProject {
+        id: "PVT_walk".into(),
+        account_id: "acct".into(),
+        owner_login: "acme".into(),
+        number: 12,
+        title: "Walkthrough fixture".into(),
+        description: String::new(),
+        url: "https://github.com/orgs/acme/projects/12".into(),
+        closed: false,
+        synced_at: now,
+        items: vec![
+            gitpilot_core::GitHubProjectItem {
+                id: "PVTI_1".into(),
+                content_type: "DraftIssue".into(),
+                content_id: None,
+                title: "Draft item".into(),
+                state: "In Progress".into(),
+                url: None,
+                repository_name: None,
+                updated_at: None,
+            },
+            gitpilot_core::GitHubProjectItem {
+                id: "PVTI_2".into(),
+                content_type: "Issue".into(),
+                content_id: Some("I_2".into()),
+                title: "Open issue".into(),
+                state: "".into(),
+                url: Some("https://github.com/acme/app/issues/2".into()),
+                repository_name: Some("acme/app".into()),
+                updated_at: Some(now),
+            },
+        ],
+    };
+    service.store.save_github_project(&project).await.unwrap();
+    state.bootstrap.github_projects = vec![project];
+    let lanes = crate::screens::project_board::lanes(&state.bootstrap.github_projects[0]);
+    let mut ids: Vec<usize> = lanes
+        .iter()
+        .flat_map(|(_, members)| members.iter().copied())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![0, 1]);
+    assert_eq!(lanes.last().unwrap().0, "Unknown");
+
+    // Render all 15 destinations in headless egui frames from the offline state.
+    let tokens = Tokens::for_theme(Theme::Dark, 1.0, "comfortable");
+    let runtime = tokio::runtime::Handle::current();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.queue = Load::Ready(AttentionSnapshot::default());
+    state.issues_list = Load::Ready(vec![]);
+    state.list = Load::Ready(vec![]);
+    state.saved_views_requested = true;
+    state.saved_issue_views_requested = true;
+    state.milestones_requested = true;
+    state.commits_requested = true;
+    state.security_requested = true;
+    state.contributors_requested = true;
+    state.signals_requested = true;
+    state.embedding_requested = true;
+    state.automations_requested = true;
+    state.webhooks_requested = true;
+    state.local_repos_requested = true;
+    state.health_requested = true;
+    state.project_cache_key = Some("PVT_walk".into());
+    state.settings_draft = Some(state.bootstrap.settings.clone());
+    state.permission_draft = Some(state.bootstrap.permissions.clone());
+    for screen in crate::nav::Screen::ALL {
+        state.screen = screen;
+        state.detail_open = false;
+        state.selected_key = None;
+        state.milestones.clear();
+        state.commits_key = "all".into();
+        state.commits_request_key = "all".into();
+        state.project_board_view = true;
+        let ctx = egui::Context::default();
+        theme::install(&ctx, Theme::Dark, 1.0, "comfortable");
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 920.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                screens::show(ui, ctx, &mut state, &tokens, &service, &runtime, &tx);
+            });
+        });
+    }
+    // Keyboard palette destination lookup finds every route without duplicates.
+    let commands = crate::nav::commands();
+    for screen in crate::nav::Screen::ALL {
+        let label = screen.label();
+        let matches: Vec<_> = commands
+            .iter()
+            .filter(|route| {
+                route
+                    .label
+                    .to_ascii_lowercase()
+                    .contains(&label.to_ascii_lowercase())
+            })
+            .collect();
+        assert!(
+            matches.iter().any(|route| route.screen == screen),
+            "palette lookup missing {label}"
+        );
+    }
+    // Missing permissions keep commands/writes denied before any network.
+    let permission_error = service
+        .create_issue("missing", "Title", "Body", &[], true)
+        .await;
+    assert!(matches!(
+        permission_error,
+        Err(gitpilot_core::GitPilotError::PermissionDenied(_))
+    ));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn native_layout_selection_acceptance_has_no_incidental_write_or_permission_change() {
+    let dir = std::env::temp_dir().join(format!("gitpilot-accept-{}", uuid::Uuid::new_v4()));
+    let creds = std::sync::Arc::new(gitpilot_core::credentials::MemoryStore::new());
+    let service = std::sync::Arc::new(
+        gitpilot_core::AppService::open(dir.clone(), creds, true)
+            .await
+            .unwrap(),
+    );
+    let bootstrap = service.bootstrap().await.unwrap();
+    let permissions_before = service.store.load_permissions().await.unwrap();
+    let providers_before = service.store.providers().await.unwrap();
+    let audit_before = service.store.audit_events(200).await.unwrap().len();
+    let snapshot = service.attention(None, chrono::Utc::now()).await.unwrap();
+    let row_412 = snapshot.rows.iter().find(|row| row.number == 412).unwrap();
+    assert!(row_412.reasons.contains(&Reason::CheckFailure));
+    assert!(row_412.reasons.contains(&Reason::ChangesRequested));
+    let row_288 = snapshot.rows.iter().find(|row| row.number == 288).unwrap();
+    assert_eq!(row_288.requested_reviewers, vec!["maya".to_string()]);
+    let row_651 = snapshot.rows.iter().find(|row| row.number == 651).unwrap();
+    assert_eq!(row_651.group, Group::Unassigned);
+    assert_eq!(row_651.key.kind, WorkKind::Issue);
+
+    // Selection and direct evidence navigation are local reads only.
+    let detail = service.pr_detail("pr-412").await.unwrap();
+    assert!(!detail.checks.is_empty());
+    let _ = service.reviewer_recommendations("pr-412").await.unwrap();
+    let mut state = UiState::from_bootstrap(bootstrap);
+    state.screen = crate::nav::Screen::Overview;
+    state.queue = Load::Ready(snapshot.clone());
+    state.queue_tab = QueueTab::AllWork;
+    state.queue_filter = Some(Group::Blocked);
+    state.queue_search = "tenant".into();
+    state.list_scroll_offset = 96.0;
+    state.selected_key = Some(row_412.key.clone());
+    crate::navigation::open_item(&mut state, row_412.key.clone(), DetailTab::Checks);
+    assert_eq!(state.detail_tab, DetailTab::Checks);
+    assert_eq!(state.origin_screen, Some(crate::nav::Screen::Overview));
+    crate::navigation::back(&mut state);
+    assert!(!state.detail_open);
+    assert_eq!(state.queue_filter, Some(Group::Blocked));
+    assert_eq!(state.queue_search, "tenant");
+    assert!((state.list_scroll_offset - 96.0).abs() < 0.01);
+    assert_eq!(state.selected_key, Some(row_412.key.clone()));
+
+    assert_eq!(
+        service.store.load_permissions().await.unwrap(),
+        permissions_before
+    );
+    assert_eq!(
+        service.store.audit_events(200).await.unwrap().len(),
+        audit_before
+    );
+    let providers_after = service.store.providers().await.unwrap();
+    assert_eq!(providers_after.len(), providers_before.len());
+    for (a, b) in providers_before.iter().zip(providers_after.iter()) {
+        assert_eq!(a.enabled, b.enabled);
+        assert_eq!(a.has_credential, b.has_credential);
+    }
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }

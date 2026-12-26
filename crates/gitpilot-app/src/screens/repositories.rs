@@ -268,7 +268,10 @@ pub fn show(
                 components::panel(tokens).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui
-                            .selectable_label(repo.favorite, if repo.favorite { "★" } else { "☆" })
+                            .selectable_label(
+                                repo.favorite,
+                                if repo.favorite { "Pinned" } else { "Pin" },
+                            )
                             .on_hover_text("Pin repository")
                             .clicked()
                         {

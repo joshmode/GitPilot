@@ -847,7 +847,7 @@ impl Store {
         for row in rows {
             let id: String = row.get("id");
             let item_rows = sqlx::query(
-                "SELECT * FROM github_project_items WHERE project_id = ? ORDER BY title",
+                "SELECT * FROM github_project_items WHERE project_id = ? ORDER BY rowid",
             )
             .bind(&id)
             .fetch_all(&self.pool)

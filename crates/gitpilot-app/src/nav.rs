@@ -271,7 +271,7 @@ pub fn shortcuts(platform: Platform) -> Vec<Shortcut> {
             description: "Close the nearest layer",
         },
         Shortcut {
-            keys: "↑ ↓".into(),
+            keys: "Up / Down".into(),
             description: "Move through work",
         },
         Shortcut {
@@ -416,7 +416,7 @@ pub fn sidebar(
     collapsed: bool,
     repositories: &[Repository],
     scope: Option<&str>,
-    queue_count: i64,
+    queue_count: Option<i64>,
     more_open: bool,
     account_login: Option<&str>,
     account_host: Option<&str>,
@@ -497,7 +497,9 @@ pub fn sidebar(
             }
             ui.add_space(8.0 * tokens.scale);
             for route in ROUTES.iter().filter(|route| route.primary) {
-                let count = (route.screen == Screen::Overview).then_some(queue_count);
+                let count = (route.screen == Screen::Overview)
+                    .then_some(queue_count)
+                    .flatten();
                 if sidebar_item(
                     ui,
                     tokens,
@@ -781,7 +783,7 @@ pub fn top_bar(ui: &mut Ui, tokens: &Tokens, info: &TopBarInfo<'_>) -> TopBarAct
                 actions.open_jobs = true;
             }
             // Synchronization freshness (actual last successful sync).
-            if components::text_button(ui, tokens, &format!("⟳ {}", info.sync_label))
+            if components::text_button(ui, tokens, info.sync_label)
                 .on_hover_text("Refresh local cache / sync status")
                 .clicked()
             {
@@ -1005,7 +1007,7 @@ mod shell_tests {
                     false,
                     &repos,
                     None,
-                    4,
+                    Some(4),
                     false,
                     Some("maya"),
                     Some("github.com"),

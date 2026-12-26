@@ -16,7 +16,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   -> exit 0 (no warnings)
 
 cargo test --workspace --locked
-  -> 58 app unit tests passed (0 failed)
+  -> 61 app unit tests passed (0 failed)
   -> 49 gitpilot-core unit tests passed (0 failed)
   -> 43 service/database integration tests passed (0 failed)
   -> 0 doc tests
@@ -40,7 +40,7 @@ cargo test --workspace work_list_             -> 7 tests passed
 cargo test --workspace project_ui_            -> 9 tests passed
 cargo test -p gitpilot-app --bin gitpilot setup_ui_      -> 7 tests passed
 cargo test --workspace secondary_ui_          -> 11 tests passed
-cargo test -p gitpilot-app --bin gitpilot native_layout_ -> 3 tests passed
+cargo test -p gitpilot-app --bin gitpilot native_layout_ -> 6 tests passed
 ```
 
 Coverage highlights:
@@ -122,16 +122,57 @@ PRAGMA integrity_check -> ok
 No window capture or interactive visual inspection was performed in this
 headless verification session.
 
+## Native launch, walkthrough and capture follow-up
+
+Run date: 2026-12-27 (follow-up completing open task-10 evidence items)
+
+Additional headless coverage added:
+
+- `native_layout_fresh_offline_profile_walkthrough_all_destinations`: fresh
+  offline profile (`demo_default=false`), Continue offline Setup completion
+  leaves permissions/providers unchanged, Projects Board/List fixture item
+  identity, all 15 destinations rendered in headless egui frames, palette lookup
+  for every route, and missing-permission command denial.
+- `native_layout_selection_acceptance_has_no_incidental_write_or_permission_change`:
+  verifies #412 failed checks + changes requested, #288 requested from maya,
+  #651 unassigned issue, Checks drill-down and Back restoring filters/search/
+  scroll/selection, with no audit/permission/provider mutation from selection.
+- `native_layout_modal_scroll_reaches_confirmation_at_140_percent`: verifies
+  wheel scrolling at 1060×680 / 140% text brings the confirmation control into
+  the window; modal scrollbars are always visible while content overflows.
+
+Native window captures were taken from the actual debug build using isolated
+temporary profiles, capturing **only the target GitPilot window** (`PrintWindow`
+cropped to the client rect) and never unrelated windows or full-desktop frames.
+The Projects capture uses an illustrative fixture seeded only in that isolated
+profile and labelled `Test fixture · Platform reliability`. Actual capture
+evidence is committed in [docs/screenshots/](screenshots/) with a manifest in
+[screenshots/README.md](screenshots/README.md). A debug-only
+`GITPILOT_QA_VIEW` selector (compiled out of release builds) sets in-memory
+navigation state for deterministic captures; no network, write, permission or
+provider path is changed.
+
+Capture review found and led to fixes for: wrapped card text overlap in project
+board/list rows, modal content clipping (now bounded with an always-visible
+vertical scroll area when needed), raw repository IDs in the review back row,
+missing-glyph arrow characters in buttons/branch labels, demo fixture account
+being shown as a live GitHub connection in Setup, sidebar count showing `0`
+before the queue loaded, and project items being sorted alphabetically instead
+of preserving sync/API order.
+
 ## Not executed
 
 - Live GitHub API calls: no user credential was provided. Transport and error
   paths are covered by local fakes/fixtures; live content is not claimed as
   verified.
 - Live provider calls: no paid/external credentials were provided.
-- Manual native visual walkthrough, window-specific screenshot capture,
-  platform screen-reader accessible-name/focus checks, and second-person
-  usability tasks on a display-enabled host: pending. Headless egui regression
-  frames cover geometry/focus/reachability only.
+- Manual native platform screen-reader accessible-name/focus check and
+  second-person usability tasks: still pending; headless egui frame tests and
+  semantic widget labels cover labels/focus/reachability, and native captures
+  now exist, but those human/assistive-technology passes require a person and
+  platform assistive tools on a display-enabled host.
+- Native macOS window captures / `.app` launch validation: only Windows captures
+  were taken in this environment.
 - Notarization/code signing and macOS `.app` launch validation: unavailable on
   this Windows host; existing packaging script retained.
 - Live Docker/Podman execution and native OS notification delivery: not verified

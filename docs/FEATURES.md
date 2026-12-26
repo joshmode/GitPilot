@@ -51,11 +51,13 @@ proposal; the implemented native product is described here.
    fixture-tested GraphQL normalization and a bounded snapshot (up to 100 items
    per project); live token verification and nested pagination beyond that
    snapshot are out of scope.
-5. **Visual/manual validation is pending on a display-enabled host.** Headless
-   egui layout/focus/reachability regressions pass, but native window captures,
-   platform screen-reader checks, a second-person usability pass and manual
-   fresh-profile walkthroughs were not performed in this environment. Design
-   proposals are not substituted for native captures.
+5. **Headless and native visual evidence now exist; a few manual checks remain.**
+   Native window captures are committed in `docs/screenshots/` from isolated
+   demo profiles (including the labelled Projects fixture and empty/no-repo
+   states), and headless egui regressions cover layout/focus/scroll. A platform
+   screen-reader pass, a second-person usability walkthrough, and live
+   credential/daemon-dependent validation were still not performed in this
+   environment.
 6. **Approval/merge and writes remain denied by default.** Each external
    mutation requires its own permission and explicit confirmation; demo data
    cannot be mutated even when permissions are granted.

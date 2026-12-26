@@ -158,7 +158,7 @@ pub fn show(
     tx: &UnboundedSender<UiEvent>,
 ) {
     let Some(key) = state.selected_key.clone() else {
-        components::text_button(ui, tokens, "← Back");
+        components::text_button(ui, tokens, "Back");
         return;
     };
     let detail = match &state.selected_detail {
@@ -171,22 +171,25 @@ pub fn show(
     };
     let back_label = state
         .origin_screen
-        .map(|screen| format!("← Back to {}", screen.label()))
-        .unwrap_or_else(|| "← Back".into());
+        .map(|screen| format!("Back to {}", screen.label()))
+        .unwrap_or_else(|| "Back".into());
     let mut go_back = false;
     ui.horizontal(|ui| {
         if components::text_button(ui, tokens, &back_label).clicked() {
             go_back = true;
         }
         ui.label(
-            RichText::new(format!(
-                "{} #{}",
-                key.repository_id, // replaced with repository name below when loaded
+            RichText::new(
                 detail
                     .as_ref()
-                    .map(|detail| detail.pull_request.number)
-                    .unwrap_or(0)
-            ))
+                    .map(|detail| {
+                        format!(
+                            "{} #{}",
+                            detail.pull_request.repository_name, detail.pull_request.number
+                        )
+                    })
+                    .unwrap_or_else(|| format!("#{} #{}", key.repository_id, key.object_id)),
+            )
             .size(tokens.micro())
             .color(tokens.text_faint),
         );
@@ -241,7 +244,7 @@ pub fn show(
             ui,
             tokens,
             Icon::Branch,
-            &format!("{} → {}", pr.head_ref, pr.base_ref),
+            &format!("{} -> {}", pr.head_ref, pr.base_ref),
             tokens.text_faint,
         );
         ui.label(

@@ -83,6 +83,8 @@ impl GitPilotApp {
         }
         state.native_notification_status =
             gitpilot_core::native_notifications::status().label().into();
+        #[cfg(debug_assertions)]
+        apply_qa_view_from_env(&mut state, &service);
         Self {
             service,
             runtime,
@@ -1025,7 +1027,7 @@ impl GitPilotApp {
                     keep_open = false;
                 }
                 ui.label(
-                    RichText::new("↑↓ move   ↵ open   esc close")
+                    RichText::new("Up/Down move   Enter open   Esc close")
                         .size(self.tokens.micro())
                         .color(self.tokens.text_faint),
                 );
@@ -1289,10 +1291,7 @@ impl GitPilotApp {
     /// Trigger background loads only on Idle transitions; calling this every
     /// frame never spawns duplicate requests.
     pub(crate) fn trigger_pending_loads(&mut self) {
-        if self.state.screen == Screen::Overview
-            && !self.state.detail_open
-            && self.state.queue.is_idle()
-        {
+        if self.state.screen == Screen::Overview && self.state.queue.is_idle() {
             self.load_attention();
         }
         if self.state.detail_open
@@ -1573,8 +1572,7 @@ impl eframe::App for GitPilotApp {
                     .queue
                     .ready()
                     .or(self.state.queue_last_good.as_ref())
-                    .map(|snapshot| snapshot.total() as i64)
-                    .unwrap_or(0);
+                    .map(|snapshot| snapshot.total() as i64);
                 let account = self
                     .state
                     .bootstrap
@@ -1693,4 +1691,94 @@ fn theme_for(settings: &AppSettings) -> Theme {
         ThemeMode::Dark => Theme::Dark,
         ThemeMode::System => Theme::Dark,
     }
+}
+
+/// Debug-only native screenshot/QA view selector. It only changes in-memory
+/// navigation state for an isolated profile; no network, permission, provider
+/// or write behavior changes. Release builds do not include this path.
+#[cfg(debug_assertions)]
+fn apply_qa_view_from_env(state: &mut UiState, service: &Arc<AppService>) {
+    let Ok(view) = std::env::var("GITPILOT_QA_VIEW") else {
+        return;
+    };
+    let pr_key = |repo: &str, id: &str| gitpilot_core::WorkKey::pr(repo, id);
+    match view.as_str() {
+        "overview" => {
+            state.screen = Screen::Overview;
+        }
+        "overview:empty" => {
+            state.screen = Screen::Overview;
+            state.queue_search = "no-matching-work".into();
+        }
+        "review:412:checks" => {
+            state.screen = Screen::Overview;
+            state.selected_key = Some(pr_key("repo-0001", "pr-412"));
+            state.selected_pr = Some("pr-412".into());
+            state.origin_screen = Some(Screen::Overview);
+            state.detail_open = true;
+            state.detail_tab = DetailTab::Checks;
+        }
+        "review:412:files" => {
+            state.screen = Screen::Overview;
+            state.selected_key = Some(pr_key("repo-0001", "pr-412"));
+            state.selected_pr = Some("pr-412".into());
+            state.origin_screen = Some(Screen::Overview);
+            state.detail_open = true;
+            state.detail_tab = DetailTab::Files;
+        }
+        "review:412:review" => {
+            state.screen = Screen::Overview;
+            state.selected_key = Some(pr_key("repo-0001", "pr-412"));
+            state.selected_pr = Some("pr-412".into());
+            state.origin_screen = Some(Screen::Overview);
+            state.detail_open = true;
+            state.detail_tab = DetailTab::Review;
+        }
+        "review:412:confirm" => {
+            state.screen = Screen::Overview;
+            state.selected_key = Some(pr_key("repo-0001", "pr-412"));
+            state.selected_pr = Some("pr-412".into());
+            state.origin_screen = Some(Screen::Overview);
+            state.detail_open = true;
+            state.detail_tab = DetailTab::Review;
+            state.confirm_action = Some("submit_review".into());
+        }
+        "review:288:discussion" => {
+            state.screen = Screen::Overview;
+            state.selected_key = Some(pr_key("repo-0002", "pr-288"));
+            state.selected_pr = Some("pr-288".into());
+            state.origin_screen = Some(Screen::Overview);
+            state.detail_open = true;
+            state.detail_tab = DetailTab::Discussion;
+        }
+        "projects:board" => {
+            state.screen = Screen::Projects;
+            state.projects_tab = 0;
+            state.project_board_view = true;
+            state.selected_project_id = Some("PVT_fixture".into());
+        }
+        "projects:list" => {
+            state.screen = Screen::Projects;
+            state.projects_tab = 0;
+            state.project_board_view = false;
+            state.selected_project_id = Some("PVT_fixture".into());
+        }
+        "settings:privacy" => {
+            state.screen = Screen::Settings;
+            state.settings_tab = crate::state::SettingsTab::Privacy;
+        }
+        "setup" => {
+            state.screen = Screen::Onboarding;
+            state.bootstrap.settings.onboarding_complete = false;
+            state.onboarding_complete = false;
+        }
+        "scope:empty" => {
+            // Used with a profile that has no cached work in scope; nothing
+            // is fabricated when no matching repository exists.
+            state.screen = Screen::Overview;
+            state.repository_scope = Some("missing-repo".into());
+        }
+        _ => {}
+    }
+    let _ = service;
 }

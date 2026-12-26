@@ -292,7 +292,7 @@ pub fn show(
                 components::badge(
                     ui,
                     tokens,
-                    &format!("↑{} ↓{}", status.ahead, status.behind),
+                    &format!("ahead {} / behind {}", status.ahead, status.behind),
                     tokens.text_muted,
                 );
                 components::badge(
@@ -340,7 +340,7 @@ pub fn show(
     components::panel(tokens).show(ui, |ui| {
         ui.label(
             RichText::new(
-                "Local execution is denied by default. Enable it in Settings → Privacy. Network and file modifications remain disabled unless separately allowed.",
+                "Local execution is denied by default. Enable it in Settings -> Privacy. Network and file modifications remain disabled unless separately allowed.",
             )
             .size(10.5)
             .color(tokens.warning),

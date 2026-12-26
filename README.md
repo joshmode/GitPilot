@@ -7,11 +7,11 @@ context. It also keeps repository health, Projects snapshots, evidence-backed AI
 explanations, guarded automation and local inspection in one Rust desktop
 application.
 
-> Native visual captures were not produced in this environment. The supplied
-> design proposals are never substituted for native screenshots; see
-> [TEST_RESULTS.md](docs/TEST_RESULTS.md) and
-> [docs/screenshots/README.md](docs/screenshots/README.md) for the recorded
-> verification and remaining display-dependent checks.
+> Native screenshots from this checkout's actual debug build are committed under
+> [docs/screenshots/](docs/screenshots/) from isolated demo profiles, captured
+> target-window only (never full-desktop captures and never the supplied design
+> proposals). See [TEST_RESULTS.md](docs/TEST_RESULTS.md) for exactly what was
+> exercised and what remains display/credential dependent.
 
 ## Status
 

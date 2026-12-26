@@ -196,7 +196,7 @@ pub fn show_inspector(
                             ui,
                             tokens,
                             Icon::Branch,
-                            &format!("{} → {}", pr.head_ref, pr.base_ref),
+                            &format!("{} -> {}", pr.head_ref, pr.base_ref),
                             tokens.text_faint,
                         );
                         ui.label(
@@ -318,17 +318,17 @@ fn show_pr_reasons(
         });
         match reason {
             Reason::CheckFailure => {
-                if components::text_button(ui, tokens, "View checks →").clicked() {
+                if components::text_button(ui, tokens, "View checks").clicked() {
                     navigation::open_item(state, key.clone(), DetailTab::Checks);
                 }
             }
             Reason::ChangesRequested | Reason::ReviewPending => {
-                if components::text_button(ui, tokens, "Discussion →").clicked() {
+                if components::text_button(ui, tokens, "Discussion").clicked() {
                     navigation::open_item(state, key.clone(), DetailTab::Discussion);
                 }
             }
             Reason::Conflict | Reason::BlockedMerge => {
-                if components::text_button(ui, tokens, "Inspect changes →").clicked() {
+                if components::text_button(ui, tokens, "Inspect changes").clicked() {
                     navigation::open_item(state, key.clone(), DetailTab::Files);
                 }
             }
@@ -686,7 +686,7 @@ pub fn show_issue_detail(
     _runtime: &tokio::runtime::Handle,
     _tx: &UnboundedSender<UiEvent>,
 ) {
-    if components::text_button(ui, tokens, "← Back").clicked() {
+    if components::text_button(ui, tokens, "Back").clicked() {
         navigation::back(state);
         return;
     }

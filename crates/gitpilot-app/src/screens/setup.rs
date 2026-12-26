@@ -70,14 +70,31 @@ pub fn settings_for_entry(mut settings: AppSettings) -> AppSettings {
     settings
 }
 
+/// Accounts that represent a real GitHub connection (the synthetic demo
+/// fixture account is excluded).
+pub fn live_accounts(state: &UiState) -> Vec<&gitpilot_core::Account> {
+    state
+        .bootstrap
+        .accounts
+        .iter()
+        .filter(|account| account.id != "account-0001")
+        .collect()
+}
+
 /// Summary of the first connection result including recoverable partial access
 /// and the connected-but-empty-repository case.
 pub fn connection_summary(state: &UiState) -> Option<String> {
-    if state.bootstrap.accounts.is_empty() {
+    let accounts = live_accounts(state);
+    if accounts.is_empty() {
         return None;
     }
-    let account_count = state.bootstrap.accounts.len();
-    let repo_count = state.bootstrap.repositories.len();
+    let account_count = accounts.len();
+    let repo_count = state
+        .bootstrap
+        .repositories
+        .iter()
+        .filter(|repo| repo.origin == DataOrigin::GitHub)
+        .count();
     Some(if repo_count == 0 {
         format!(
             "{account_count} account(s) connected, but no repositories were discovered yet. Discovery can be retried; this is a recoverable state."
@@ -310,7 +327,7 @@ pub fn show(
                     save_setup_entry(SetupChoice::ConnectGitHub, state, service, runtime, tx);
                 }
             });
-            if !state.bootstrap.accounts.is_empty() {
+            if !live_accounts(state).is_empty() {
                 components::divider(ui, tokens);
                 if let Some(summary) = connection_summary(state) {
                     ui.label(
@@ -320,7 +337,7 @@ pub fn show(
                     );
                 }
                 ui.horizontal_wrapped(|ui| {
-                    let account_id = state.bootstrap.accounts.first().map(|a| a.id.clone());
+                    let account_id = live_accounts(state).first().map(|a| a.id.clone());
                     if components::button(ui, tokens, "Discover repositories").clicked()
                         && let Some(account_id) = account_id.clone()
                     {
@@ -379,7 +396,7 @@ pub fn show(
             );
             ui.label(
                 RichText::new(
-                    "Closing or cancelling device authorization leaves this profile unchanged. You can start the connection again at any time from here or Settings → GitHub.",
+                    "Closing or cancelling device authorization leaves this profile unchanged. You can start the connection again at any time from here or Settings -> GitHub.",
                 )
                 .size(tokens.meta())
                 .color(tokens.text_muted),

@@ -498,16 +498,8 @@ pub fn cluster_row(
         x += 26.0 * tokens.scale;
     }
     let title_pos = egui::pos2(x, rect.min.y + 10.0 * tokens.scale);
+    let meta_pos = egui::pos2(x, title_pos.y + title_galley.size().y + 4.0 * tokens.scale);
     ui.painter().galley(title_pos, title_galley, tokens.text);
-    let meta_pos = egui::pos2(
-        x,
-        title_pos.y
-            + ui.painter()
-                .layout_no_wrap(title.into(), tokens.font_body(), tokens.text)
-                .size()
-                .y
-            + 4.0 * tokens.scale,
-    );
     let mut meta_x = meta_pos.x;
     if let Some(status) = status_icon {
         let status_rect = egui::Rect::from_center_size(
@@ -628,21 +620,25 @@ pub fn centered_modal<R>(
     let bounds = modal_bounds(screen, tokens, width);
     let width = bounds.width();
     let max_height = bounds.height();
-    egui::Window::new(format!("modal_{width}"))
-        .title_bar(false)
-        .resizable(false)
-        .collapsible(false)
+    let inner_width = (width - 36.0 * tokens.scale).max(240.0);
+    let inner_max_height = (max_height - 36.0 * tokens.scale).max(180.0);
+    let modal_height = inner_max_height.min(520.0 * tokens.scale);
+    egui::Area::new(egui::Id::new("centered_modal_layer"))
+        .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .max_width(width)
-        .max_height(max_height)
-        .fixed_size([width, 0.0])
-        .frame(modal_frame(tokens))
         .show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("modal_scroll")
-                .max_height(max_height - 36.0 * tokens.scale)
-                .show(ui, |ui| {
-                    content(ui);
-                });
+            modal_frame(tokens).show(ui, |ui| {
+                ui.set_min_width(inner_width);
+                ui.set_max_width(inner_width);
+                ui.set_min_height(modal_height);
+                egui::ScrollArea::vertical()
+                    .id_salt("centered_modal_scroll")
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    .max_height(modal_height)
+                    .show(ui, |ui| {
+                        content(ui);
+                    });
+            });
         });
 }
