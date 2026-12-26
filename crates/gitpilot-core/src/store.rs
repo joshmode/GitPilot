@@ -2967,7 +2967,7 @@ async fn upsert_observation_row(
     Ok(())
 }
 
-fn observation_from_row(row: sqlx::sqlite::SqliteRow) -> PrObservation {
+pub(crate) fn observation_from_row(row: sqlx::sqlite::SqliteRow) -> PrObservation {
     PrObservation {
         repository_id: row.get("repository_id"),
         pr_id: row.get("pr_id"),
@@ -3006,7 +3006,7 @@ pub fn observation_from_records(
     }
 }
 
-fn repo_from_row(r: sqlx::sqlite::SqliteRow) -> Repository {
+pub(crate) fn repo_from_row(r: sqlx::sqlite::SqliteRow) -> Repository {
     Repository {
         id: r.get("id"),
         account_id: r.get("account_id"),
@@ -3033,7 +3033,7 @@ fn repo_from_row(r: sqlx::sqlite::SqliteRow) -> Repository {
     }
 }
 
-fn pr_from_row(r: sqlx::sqlite::SqliteRow) -> PullRequest {
+pub(crate) fn pr_from_row(r: sqlx::sqlite::SqliteRow) -> PullRequest {
     PullRequest {
         id: r.get("id"),
         repository_id: r.get("repository_id"),
@@ -3075,7 +3075,7 @@ fn pr_from_row(r: sqlx::sqlite::SqliteRow) -> PullRequest {
     }
 }
 
-fn issue_from_row(r: sqlx::sqlite::SqliteRow) -> Issue {
+pub(crate) fn issue_from_row(r: sqlx::sqlite::SqliteRow) -> Issue {
     Issue {
         id: r.get("id"),
         repository_id: r.get("repository_id"),

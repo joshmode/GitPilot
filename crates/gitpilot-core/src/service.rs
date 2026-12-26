@@ -2,6 +2,7 @@
 //! persistence mutation and AI call is initiated here.
 
 use crate::ai::{self, GenerationRequest, MockProvider, Router};
+use crate::attention::AttentionSnapshot;
 use crate::commands::{CommandPolicy, CommandRunner};
 use crate::credentials::{CredentialKind, CredentialStore};
 use crate::domain::*;
@@ -295,6 +296,16 @@ impl AppService {
 
     pub async fn refresh_dashboard(&self) -> Result<Dashboard> {
         intelligence::dashboard(&self.store).await
+    }
+
+    /// Derive the scoped attention queue from local cached work at `now`.
+    /// No network, SQL writes or AI calls occur here.
+    pub async fn attention(
+        &self,
+        repository_id: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<AttentionSnapshot> {
+        crate::attention::build_snapshot(&self.store, repository_id, now).await
     }
 
     pub async fn connect_github(&self, token: &str, host: &str) -> Result<Account> {

@@ -5,6 +5,7 @@
 //! permission checks in [`permissions`] and are audited by [`store`].
 
 pub mod ai;
+pub mod attention;
 pub mod commands;
 pub mod credentials;
 pub mod demo;
@@ -26,6 +27,7 @@ pub mod webhooks;
 pub mod workflows;
 
 pub use ai::ProviderKind;
+pub use attention::{AttentionSnapshot, Group, QueueRow, Reason, SourceGap, WorkKey, WorkKind};
 pub use domain::*;
 pub use error::{GitPilotError, Result};
 pub use jobs::{JobHandler, JobRunner};
