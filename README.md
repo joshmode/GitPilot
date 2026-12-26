@@ -1,22 +1,44 @@
 # GitPilot
 
-GitPilot is a native, AI-native GitHub project command centre. It combines
-repository and project health, pull-request review, evidence-backed AI
-explanations, persistent project memory and guarded automation in one Rust
-desktop application.
+GitPilot is a native GitHub work queue and review workspace. It opens on
+**Needs attention** across repositories, shows why cached work needs a decision,
+and connects each item to checks, discussion and diff evidence without losing
+context. It also keeps repository health, Projects snapshots, evidence-backed AI
+explanations, guarded automation and local inspection in one Rust desktop
+application.
 
-> Visual artifact pending: the managed session did not expose a display to
-> `screencapture`. The native binary was launched and SQLite demo data was
-> verified; see [TEST_RESULTS.md](docs/TEST_RESULTS.md) and
-> [SCREENSHOT_UNAVAILABLE.txt](docs/SCREENSHOT_UNAVAILABLE.txt). Do not use a
-> mockup as a substitute.
+> Native visual captures were not produced in this environment. The supplied
+> design proposals are never substituted for native screenshots; see
+> [TEST_RESULTS.md](docs/TEST_RESULTS.md) and
+> [docs/screenshots/README.md](docs/screenshots/README.md) for the recorded
+> verification and remaining display-dependent checks.
 
 ## Status
 
 GitPilot is under active implementation. See [FEATURES.md](docs/FEATURES.md) for
 the exact implemented/partial/deferred inventory. The application opens in
 **Demo mode** by default and uses visibly labelled synthetic data unless a
-GitHub account is connected.
+GitHub account is connected. First-run Setup offers two clear choices:
+**Explore demo** (when seeded data is present) or **Continue offline** and
+**Connect GitHub**. Optional provider, review, sandbox and alert setup stays in
+Settings.
+
+The redesign adds:
+
+- a deterministic scoped **Needs attention** queue (Blocked, Awaiting review,
+  Stale, Unassigned) with a single shared inspector, keyboard navigation and
+  Back restoration of scope, filters, search, page, scroll and focus;
+- honest cache observations (`migrations/0005_pr_observations.sql`): checks
+  and reviews are tracked per PR head and source, unavailable sources are never
+  shown as an all-clear, and prior evidence stays dated and separate;
+- a six-tab review surface with validated diff gutters, head-filtered checks,
+  private-review drafts keyed by work item and head SHA, and typed-confirmation
+  submission paths;
+- a read-only Projects Board/List over the same cached items (up to 100 per
+  project, explicitly labelled), separate milestones and repository groups;
+- categorized Settings with per-form drafts, Save/Discard, permission-impact
+  previews and links to Setup and Application health;
+- shared native shell, layout, theme and icon primitives across all 15 routes.
 
 ## Quick start
 
@@ -50,8 +72,8 @@ Set `GITPILOT_DATA_DIR` to use an isolated development profile. Set
 
 ```bash
 cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
 See [ARCHITECTURE.md](docs/ARCHITECTURE.md), [SECURITY.md](docs/SECURITY.md),

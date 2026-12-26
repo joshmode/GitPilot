@@ -1,75 +1,63 @@
 # Feature completion matrix
 
-Last verified: 2026-10-29. This inventory is intentionally conservative. A
-feature is marked **Implemented** only where the visible UI path calls a real
-service implementation.
+Last verified: 2026-12-26 (redesign task 10 verification run).
+
+This inventory is intentionally conservative. A feature is marked **Implemented**
+only where the visible UI path calls a real service implementation. Guidelines:
+[Design.md](../Design.md) and [Agent-plan.md](../Agent-plan.md) are the baseline
+proposal; the implemented native product is described here.
 
 | Area | Status | Evidence and limits |
 |---|---|---|
-| Native Rust/egui GUI | Implemented | `cargo run -p gitpilot-app`; 15 workspaces, dark/light tokens, resizable sidebar |
-| Demo mode | Implemented | Seeded account, 3 repositories, 6 PRs, issues, releases, checks, diffs, knowledge and notifications; every origin is labelled `Demo data` |
-| SQLite persistence | Implemented | WAL, foreign keys, versioned migrations v1→v4, FTS5, search source mirror, indexed list queries |
-| Background jobs | Implemented | Persisted queue, dedupe, recovery, retry, cancellation, bounded dispatcher and UI inspector; sync/review jobs dispatch through registered handlers |
-| GitHub repository discovery | Implemented | REST `/user/repos`, pagination, account-scoped persistence |
-| GitHub PR/issue/release sync | Implemented | Full bounded pagination, ETag conditional requests, PR details/checks/reviews/files, merged/closed windows, milestones, releases and bounded branch overview |
-| GitHub commits sync | Implemented | Bounded default-branch history sync (up to 300 commits), parent/author/verification metadata and PR linkage; no full-history mirror |
-| GitHub reviews | Implemented | Read comments/decisions with current-head logic; guarded human summary review and validated line comments |
-| Guarded GitHub write test | Implemented | Create-issue path requires write permission plus a typed confirmation; demo repositories cannot be mutated |
-| GitHub Projects v2 | Implemented | Typed GraphQL repository-owner query, pagination, status-field normalization, project/item persistence and explicit unavailable state; live verification requires a token with Projects v2 access |
-| GitHub OAuth | Implemented | Public-client device flow with explicit client ID; PAT and OS keychain remain supported. GitHub App private-key flow still requires a backend |
-| Multi-account storage | Implemented | Separate account IDs, hosts and OS credential entries |
-| Dashboard | Implemented | Database-derived PR/review/CI/stale/issue metrics, saved snapshot, repository health, explicit missing-data states |
-| Project brief | Implemented | Deterministic, evidence-labelled brief; generated AI synthesis optional |
-| PR cockpit | Implemented | Views, search, pagination, metadata, checks, discussion, findings, readiness and selectable one-sentence/executive/developer/detailed/file-by-file explanations |
-| Diff viewer | Implemented | Unified/side-by-side, strict hunk parsing, real line anchors, binary and generated-file handling |
-| Commit explorer | Implemented | Persisted commits, metadata, PR linkage, diff-grounded explanations with uncertainty, review focus and on-demand GitHub commit-file diff viewer |
-| Cross-PR overlap | Implemented | Deterministic shared-file signals; intentionally not labelled as a conflict |
-| Contributor workspace | Implemented | Assignment/review workload, bottleneck signals, CODEOWNERS-backed reviewer suggestions and configurable individual counters; never auto-assigned or used as productivity ranking |
-| Provider adapters | Implemented | Independent OpenAI Responses, Anthropic Messages, Gemini, OpenAI-compatible and Ollama protocols, plus mock; documented streaming event parsers and cancelling workspace stream |
-| Provider routing/budgets | Implemented | Persisted policies, cost estimates, fallback disclosure fields, usage ledger |
-| Model discovery | Implemented | OpenAI/OpenAI-compatible `/v1/models`, Gemini model-list and Ollama `/api/tags`; Anthropic uses documented explicit model entry |
-| AI code review | Implemented | Deterministic checks, optional structured AI review, confidence/evidence validation, dedupe, lifecycle, persisted runs, file exclusions and review-policy validation |
-| Review publishing | Implemented | Human summary/line-comment publication and explicit multi-finding publication require separate permission plus confirmation; only validated anchors become line comments, dismissed findings are excluded, and no automatic AI publication occurs |
-| Knowledge memory | Implemented | FTS5 retrieval, provenance, explicit-fact flag, local documentation ingestion |
-| Vector/hybrid retrieval | Implemented | Opt-in local vector storage and cosine ranking layered over FTS5; OpenAI/OpenAI-compatible/Gemini/Ollama embedding adapters, content-hash invalidation, provider permission gate and deterministic fixture test. FTS5 remains fully functional without embeddings |
-| NL investigation | Implemented | Local evidence answer or provider synthesis; empty retrieval is not negative evidence |
-| Automation engine | Implemented | Typed triggers/conditions/actions, validated GUI builder, dry run, approval gates, idempotency, run history, scheduled tick and webhook event ingestion; unattended scheduling can use an external scheduler |
-| Webhook receiver | Implemented | Separate `gitpilot-webhook` binary verifies HMAC-SHA256 over raw bytes, caps payloads, deduplicates delivery IDs, persists verified events and routes typed triggers; polling remains fallback and the desktop app opens no public listener |
-| Local Git | Implemented | Connect working tree, status, branch list, tags, log, diff/compare, GitHub compare and indexed code search through argument-safe Git commands |
-| Safe execution | Implemented with host-runtime limitation | Structured command vectors, allow-list, timeout/cancellation, sanitized PATH, macOS `sandbox-exec` network denial, plus Docker/Podman backend with non-root user, dropped capabilities, read-only root/source, no host home or Docker socket, bounded CPU/memory/PIDs and network disabled by default; runtime execution was not verifiable because the managed daemon was inaccessible |
-| Search/palette | Implemented | FTS5 global search, command palette, recent items, saved-view storage API, keyboard reference |
-| Notifications | Implemented | In-app centre, read/snooze, dedupe keys, quiet hours, per-repository policy and native macOS UserNotifications delivery gated by packaged-app detection; other platforms report unsupported rather than faking delivery |
-| Release workspace | Implemented | Release history, evidence-backed readiness, blockers, dependency/breaking-change/migration signals, draft notes and guarded draft/publish creation |
-| Security signals | Implemented | Code-scanning, Dependabot and secret-scanning ingestion with explicit not-checked/unavailable/no-alerts/findings states |
-| Audit log | Implemented | Mutations, review runs, automation runs, command execution, permission/provider changes; TSV export from Settings |
-| Backup/deletion | Implemented | SQLite `VACUUM INTO`, integrity check, explicit typed deletion confirmation |
-| macOS packaging | Implemented | `scripts/package-macos.sh` creates `.app`; signing/notarization documented but not performed without certificates |
-| Windows/Linux packaging | Partial | Windows Credential Manager adapter compiles behind its target; Linux refuses plaintext until a reviewed Secret Service backend is added. Packaging/signing still require target-host validation |
+| Native Rust/egui GUI | Implemented | `cargo run -p gitpilot-app`; all 15 routes remain directly searchable; shared shell uses 216/56 scaled rail, 56 scaled header, 360–400 inspector, responsive `layout::panes`, vector outline icons and folded-wing mark |
+| Themes, density, scale | Implemented | Opaque dark/light tokens (`#17191d`, `#111317`, `#ffffff`, `#f5f6f8`, `#ff985f`), contrast-tested; 0.8–1.4 font scale; comfortable/compact hit sizes; custom paint scales with text |
+| First-run Setup | Implemented | Two choices (**Explore demo** / **Connect GitHub**) with **Continue offline** when demo data is unavailable/disabled; never reseeds disabled profiles; setup completion saved with error handling; returning profiles land on Needs attention; optional provider/review/sandbox/alert setup stays in Settings |
+| Demo mode | Implemented | Seeded account, 3 repositories, 6 PRs, issues, releases, checks, diffs, knowledge and notifications; demo fixtures are explicit known observations; every origin is labelled `Demo data`; mixed origins labelled separately |
+| Needs attention queue | Implemented | Deterministic cross-repository queue over local cache with keyset-paged read snapshot; typed reasons; groups Blocked, Awaiting review, Stale, Unassigned; hidden empty groups; scoped counts; filters `All work`, `Pull requests`, `Issues`; reason Filter; explicit loading/error/partial/never-connected/empty states; no query per frame |
+| Cache observations | Implemented | Migration v5 `pr_observations` per repository, PR, head SHA and source (`checks`/`reviews`); tracks last attempt, success, last success time and summary; failures preserve prior dated evidence and never fabricate pass/empty review; list-only 304 retries incomplete detail on explicit sync; profile deletion clears records |
+| Freshness | Implemented | `Store::repository_sync_times` from `last_synced_at`; dashboard/health use oldest included sync time or unknown; pushes never imply sync; source gaps shown separately even after repo sync |
+| Telegram-style queue inspector | Implemented | Single inspector from selected key; reasons link directly to Checks, Discussion or Files; issue author/assignee/milestone preserved; previous/next and arrow keys; Enter opens; Back restores scope, filters, search, page, scroll and focus; narrow layout opens detail in place with Back |
+| Pull request review | Implemented | Six tabs (Overview, Files, Checks, Discussion, Commits, Review); check evidence filtered by current head with older-head disclosure; validated anchors from parsed hunks; unified/split, whitespace, missing/binary/generated/large-file states; cached vs reported file counts; reviewer recommendations, risk, readiness and links |
+| Review safety and drafts | Implemented | Draft text/finding selections/preview keyed by WorkKey + head SHA; head change retains text for recovery but separates previews/anchors; Explain depth is explicit; private review distinct from Submit review; typed confirmation, destination, visibility, payload and permission shown; demo publication blocked even with permission; escape closes only nearest layer |
+| Work lists | Implemented | Shared row hierarchy and request-ID/scope contract for searches/views/issues/branches; scoped Mine (`Authored by me`) and NeedsReview (`Requested from me`) resolve per account; multi-account personal views require identity and restrict repositories; shared predicate/bind order for count and rows; ID tiebreaker; Next only when `(page + 1) * page_size < total`; page reset on filter/query/scope/saved view change; empty success stable |
+| Issues composer | Implemented | Live-target composer with explicit fixed destination, public visibility, typed `create` confirmation, permission gate and draft preservation on failure/scope changes; never silently retargets |
+| Repositories | Implemented | Scoped health and missing signals; favorites, group assignment, branch overview, discovery, network sync; quick access favorites first then recent, compact limit of five |
+| Projects | Implemented | Read-only GitHub Projects snapshot selector by account + project ID; default most recently synced open project; closed selectable; Board/List over identical cached item IDs with shared selection; exact mixed-case custom lanes, blank/unknown -> Unknown last; board-local repo filter matched by account and full_name; limited snapshot up to 100 labelled; synced time and Open on GitHub; verified cached PR/issue matching by account/repository/kind/canonical URL or compatible ID, otherwise read-only preview; missing/empty distinguished |
+| Milestones and groups | Implemented | Separate Milestones and Repository groups tabs; due date, closed/total thin bar only for known positive totals, zero denominator `No issues`, missing `Unavailable`; working local group flow replaces deferred New workspace button |
+| Settings | Implemented | Scrollable category list + one form pane; all nine categories retained; links to Setup and Application health; per-form draft with Save/Discard and dirty indicator; permission impact before saving; device/token flows, privacy, audit export, notification limits, sandbox policy, retention, backup, integrity, typed `DELETE` deletion and recovery preserved; explicit System (dark fallback) theme |
+| Secondary tools | Implemented | Commits list + commit-specific detail/diff with request contract and deliberate empty state; People alphabetical assignments/pending reviews without ranking; Quality explicit four coverage labels with per-source recovery; Activity separates workspace-wide brief, recent events and releases with live-repo release gating and stale draft invalidation; AI workspace separates local retrieval/provider synthesis with source inspection, cost/permission/cancel; Automations separates rule list/editor, dry run, approvals and history; Local separates browsing/search from guarded commands; Jobs/notifications concise rows with read/snooze/retry/cancel only when supported and native delivery limitation labelled |
+| SQLite persistence | Implemented | WAL, foreign keys, versioned migrations v1→v5, FTS5, search source mirror, indexed list queries |
+| Background jobs | Implemented | Persisted queue, dedupe, recovery, retry, cancellation, bounded dispatcher, job details reachable from header even when idle; sync/review jobs dispatch through registered handlers |
+| GitHub repository discovery/sync | Implemented | REST `/user/repos`, account-scoped persistence, bounded pagination, ETag conditional requests, PR details/checks/reviews/files, merged/closed windows, milestones, releases, bounded branches/commits; checks/reviews failures recorded as observations |
+| GitHub OAuth / multi-account | Implemented | Public-client device flow with explicit client ID; PAT and OS keychain supported; separate account IDs, hosts and credential entries |
+| Provider adapters / routing | Implemented | Independent OpenAI Responses, Anthropic, Gemini, OpenAI-compatible, Ollama and mock protocols; persisted routing/budgets/usage; model discovery; optional embeddings/hybrid retrieval with content-hash invalidation |
+| AI review and publishing | Implemented | Deterministic checks, optional structured AI review, validation, dedupe, lifecycle, persisted runs, file exclusions, review-policy validation; human summary/line comments and selected-finding publishing require separate permission + typed confirmation; only validated anchors become line comments; no automatic publication |
+| Knowledge / local Git / execution | Implemented | FTS5 retrieval with provenance, local doc ingestion; structured local Git inspection/search/compare; guarded allow-listed command runner with host/container policies |
+| Automation engine / webhooks | Implemented | Typed triggers/conditions/actions, builder, dry run, approval gates, idempotency, history, scheduled tick; separate webhook binary verifies HMAC and dedupes deliveries |
+| Notifications / release workspace / security / audit | Implemented | In-app centre with read/snooze/dedupe/quiet hours/per-repo policy; native delivery labelled unavailable where unsupported; evidence-backed release reports and guarded publication; four explicit security coverage states; audit log + TSV export; backup/integrity/typed deletion |
+| macOS packaging | Partial | Existing `scripts/package-macos.sh`; not revalidated in this Windows session; signing/notarization not performed |
+| Windows/Linux packaging | Partial | Windows Credential Manager compiles behind target; Linux refuses plaintext credential persistence until reviewed Secret Service backend exists; packaging/signing require target-host validation |
 
 ## Explicit limitations
 
 1. **No real credentials are included.** Live GitHub and provider operations
-   require the user’s accounts and are error-tested with fixtures/mocks.
-2. **AI findings are never published automatically.** The GUI requires the user
-   to select findings, preview anchors, provide a summary and confirm a single
-   review submission. Findings without validated diff anchors are included only
-   in that review summary.
-3. **Host execution is not a VM.** The command runner has allow-lists,
-   timeouts and environment scrubbing, but the OS process is not a complete
-   isolation boundary.
-4. **Projects v2 and webhooks need live credentials/deployment.** Projects v2
-   has a fixture-tested GraphQL path but no live token verification here.
-   Webhooks require deploying the separate receiver behind TLS; the desktop app
-   does not claim to be a public listener.
-5. **Visual QA is limited.** The native process launched successfully and
-   initialized demo SQLite; this managed session could not reliably expose a
-   screenshot through the renderer or display capture. Use
-   `scripts/capture-screenshot.sh` on a desktop session.
-6. **Approval/merge remains disabled by default.** Human summary reviews, line
-   comments, issue creation and releases each require separate permissions and
-   confirmation; branch protection is never bypassed.
-7. **Important host validation is still environment-specific.** The release
-   binary and app bundle were built on macOS arm64, but launch behavior under
-   LaunchServices and code signing could not be fully verified in this
-   session.
-
+   require user accounts and remain error-tested with fixtures/fakes.
+2. **AI findings are never published automatically.** Publication requires
+   explicit selection, preview, summary, permission and typed confirmation;
+   unanchored findings remain summary-only.
+3. **Host execution is not a VM.** Allow-lists, timeouts and environment
+   scrubbing remain, but the OS process is not a complete isolation boundary.
+4. **Projects and webhooks need live credentials/deployment.** Projects v2 has
+   fixture-tested GraphQL normalization and a bounded snapshot (up to 100 items
+   per project); live token verification and nested pagination beyond that
+   snapshot are out of scope.
+5. **Visual/manual validation is pending on a display-enabled host.** Headless
+   egui layout/focus/reachability regressions pass, but native window captures,
+   platform screen-reader checks, a second-person usability pass and manual
+   fresh-profile walkthroughs were not performed in this environment. Design
+   proposals are not substituted for native captures.
+6. **Approval/merge and writes remain denied by default.** Each external
+   mutation requires its own permission and explicit confirmation; demo data
+   cannot be mutated even when permissions are granted.
+7. **Schema migration is additive.** Profile deletion removes observation rows.
+   Rolling back UI commits must not downgrade the v5 database.

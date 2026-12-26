@@ -1,106 +1,156 @@
 # Verification results
 
-Run date: 2026-10-29
+Run date: 2026-12-26 (redesign implementation and task 10 verification)
+
+Environment: Windows x86_64, stable Rust/Cargo 1.101.0 (edition 2024,
+workspace pinned `--locked`), isolated headless test execution. Baseline
+commit before changes: `1938e219d2a68fc6d6452a9488fc39d4bb39a52e`.
 
 ## Executed
 
 ```text
-cargo check --workspace --offline
-  -> Finished successfully
-
-cargo test --workspace --offline
-  -> 39 core unit tests passed
-  -> 35 service/database integration tests passed (current suite)
-  -> webhook binary and app unit targets compiled and ran
-  -> 0 app unit tests (GUI smoke tested separately)
-
-/opt/homebrew/Cellar/rust/1.99.1/bin/cargo-clippy --offline --workspace --all-targets -- -D warnings
-  -> Finished successfully
-
-/opt/homebrew/Cellar/rust/1.99.1/bin/cargo-fmt --all -- --check
+cargo fmt --check
   -> exit 0
+
+cargo clippy --workspace --all-targets --locked -- -D warnings
+  -> exit 0 (no warnings)
+
+cargo test --workspace --locked
+  -> 58 app unit tests passed (0 failed)
+  -> 49 gitpilot-core unit tests passed (0 failed)
+  -> 43 service/database integration tests passed (0 failed)
+  -> 0 doc tests
+  -> 0 failed workspace-wide
 ```
 
-The direct Homebrew toolchain invocations are used because the managed sandbox
-prevents `rustup` from creating its temp files. This is an environment
-constraint, not a suppressed lint.
+Baseline before changes was 39 core unit + 35 integration tests (`cargo test
+--workspace --locked`); all baseline tests still pass.
+
+## Redesign test coverage
+
+Named prefixes from the implementation plan were run individually and pass:
+
+```text
+cargo test -p gitpilot-core observation_      -> 7 tests passed
+cargo test -p gitpilot-core attention_        -> 7 tests passed
+cargo test -p gitpilot-app --bin gitpilot shell_         -> 7 tests passed
+cargo test -p gitpilot-app --bin gitpilot queue_ui_      -> 10 tests passed
+cargo test --workspace review_ui_             -> 8 tests passed
+cargo test --workspace work_list_             -> 7 tests passed
+cargo test --workspace project_ui_            -> 9 tests passed
+cargo test -p gitpilot-app --bin gitpilot setup_ui_      -> 7 tests passed
+cargo test --workspace secondary_ui_          -> 11 tests passed
+cargo test -p gitpilot-app --bin gitpilot native_layout_ -> 3 tests passed
+```
+
+Coverage highlights:
+
+- **Observations (migration v5):** successful empty review/check responses are
+  distinct from failed/unavailable fetches (local fake HTTP server), failures
+  preserve prior dated evidence, new heads are unknown until observed, list-only
+  304 is bypassed for incomplete sources on explicit sync, v4 upgrade and fresh
+  profile reopen safely, profile deletion clears observations, never-synced
+  repositories report unknown freshness, and old live rows are unverified.
+- **Attention queue:** seeded demo yields four unique items (#412 blocked with
+  two reasons, #176 blocked with conflict/checks/requested review, #288 awaiting
+  review with named request, #651 unassigned), web-console scope yields 288 and
+  651, #291/#604 excluded, exact 14-day UTC stale boundary, drafts require a
+  concrete blocker, unknown observations contribute no review/CI reasons,
+  duplicate numbers across repositories and a 501st PR are retained.
+- **Shell and layout:** all 15 routes in the single inventory including Projects
+  and Setup, Shift+Command/Ctrl+R opens Repositories without refreshing,
+  shortcut labels on macOS/Windows/Linux, notification count only on the bell,
+  contrast targets in both themes, compact sizing, and `layout::panes` at
+  1440×920, 1060×680 and 1.4 scale.
+- **Queue UI / request contract:** filter intersections and visible counts,
+  hidden empty groups, scope change mid-load, late failures ignored, empty data
+  across 100 frames spawns one request, selection removal selects a neighbour,
+  arrow navigation/wraparound, open/back restores scope/filters/search/page/
+  scroll/focus, narrow detail in place, and failed/partial sources never render
+  an all-clear.
+- **Review and drafts:** A→B switch ignores late detail/explanation events,
+  outdated check SHA disclosed separately, unanchored finding remains summary
+  only, missing patches/binary/generated/2-cached-vs-11-reported states, 140%
+  scale roles, Escape with draft keeps text, and demo publication is blocked
+  even with permission granted.
+- **Work lists:** scoped Mine/NeedsReview/Stale with and without search, multi-
+  account identity requirement and repository restriction, selected-repo account
+  resolution, 40-exactly/41 pagination boundary, stable empty response, Next
+  enabled only with a further page, page reset and out-of-order search ignored,
+  live issue draft keeps its destination when scope switches to demo data.
+- **Projects:** 0/9/100 items, mixed-case labels preserved with stable first-seen
+  order and Unknown last, drafts without URL/repo in All only, two owners with
+  project #12 selected by account/ID, repeated issue numbers across repos do not
+  cross-match, missing access, milestone `Unavailable` vs `NoIssues` vs ratio.
+- **Setup/Settings:** seeded Explore demo leaves permissions/providers unchanged,
+  demo-disabled offers Continue offline without reseeding, returning profile
+  starts on Needs attention and persists choice, cancelled device flow clears
+  codes, connected-with-no-repos is recoverable, discovery/save failures stay on
+  Setup, restart preserves chosen settings/landing route; settings categories
+  retain draft Save/Discard and permission impact display.
+- **Secondary tools:** late commit response ignored, all four security coverage
+  labels, empty evidence not treated as clean, cancelled streaming distinct
+  from empty answer, draft automation distinct from approved run, denied local
+  command blocked before spawn, notification read/snooze supported only when
+  valid, retry only failed jobs and cancel only queued/running, draft release
+  invalidated when scope changes.
+- **Headless native layout regression:** egui Context frames across 1060×680,
+  1280×800, 1440×920 × scales 0.8/1.0/1.4 × comfortable/compact × dark/light
+  with long repository/title text, large counts and mixed origins/no-access/
+  offline/loading states; asserts pane geometry non-overlap, interactive rect
+  non-overlap, stored visible focus, and reachable Back/confirmation bounds.
 
 ## Native launch smoke test
 
-`GITPILOT_DATA_DIR=/tmp/gitpilot-branch-smoke target/release/gitpilot` remained alive
-after startup. It created a WAL-mode SQLite database and logs. SQLite reported:
+An isolated Windows profile was launched with
+`GITPILOT_DATA_DIR` pointing at a fresh temporary directory using the debug
+binary built from this checkout (`cargo build --locked -p gitpilot-app --bin
+gitpilot`). The process stayed alive for the 4-second smoke window and was then
+stopped; the temporary profile was never used for writes beyond demo seeding.
+It created `gitpilot.sqlite`, WAL files and `logs/`. Read-only SQLite inspection
+of that isolated profile reported:
 
 ```text
-3 repositories
-6 pull requests
-1 CODEOWNERS knowledge fixture
-0 embeddings before explicit indexing
-4 providers with optional embedding models
+schema_migrations max version -> 5
+pr_observations table present -> 1
+repositories -> 3
+pull_requests -> 6
+pr_observations rows -> 12 (demo checks + reviews observations)
 PRAGMA integrity_check -> ok
 ```
 
-The window process emitted only macOS service diagnostics
-(`NSWorkspaceNotificationCenter`/`hiservices-xpcservice`), not an application
-panic. The environment did not permit taking a screenshot.
-
-## Additional audit verification
-
-The review pass also added regression coverage for:
-
-- SQL-backed PR view filtering and pagination/count agreement
-- user-scoped “My PRs” and “Needs my review”
-- deterministic and AI review idempotency and policy file exclusions
-- security-alert persistence and clear/replace behavior
-- duplicate job suppression
-- symlink-safe local documentation ingestion
-- command executable/privilege rejection
-- enterprise-host validation and base64 content bounds
-- automatic private-review execution once per PR head
-- persisted job dispatcher startup and runtime initialization
-
-Latest workspace test totals: **39 unit tests + 35 integration tests**, all
-passing. Strict Clippy and `cargo fmt --check` also pass.
-
-Final release-binary smoke test also initialized schema migration version 4,
-3 demo repositories, 6 pull requests, 0 jobs and reported
-`PRAGMA integrity_check = ok`.
-
-Post-audit additions include a live job dispatcher, migration v1→v2 coverage,
-security-alert ingestion, release reports, commit diff retrieval, guarded
-GitHub write/review boundaries, Projects v2, webhook verification, native
-notification fallback and source-link navigation fixes. The latest workspace
-run is **39 unit + 35 integration tests**, all passing, with fmt
-and strict Clippy clean.
+No window capture or interactive visual inspection was performed in this
+headless verification session.
 
 ## Not executed
 
-- Live GitHub API calls: no user credential was provided. Transport, pagination,
-  authentication-error and rate-limit paths are covered by focused unit tests;
-  live content is not claimed as verified.
-- Live provider calls: no paid/external credentials were provided. The
-  deterministic provider and IMDS protocol shapes are tested.
-- Notarization/code signing: no Apple Developer identity was available.
-- Reliable GUI screenshot capture: the managed session exposed no usable
-  display to the capture path; this is recorded explicitly rather than replaced
-  with a mockup.
-- LaunchServices app opening was unavailable in this managed macOS session, so
-  the bundle was validated structurally and its executable was launched
-  directly. This is not equivalent to a signed, notarized user install test.
-- Live Docker/Podman execution: the managed session could not access the
-  Docker daemon. The backend's structured policy is unit-tested, but runtime
-  container isolation is not claimed as verified here.
-- Native macOS notification delivery from a packaged app: the adapter compiled
-  and its bare-binary fallback is tested, but OS authorization/banner delivery
-  requires a signed desktop session.
-- Live Projects v2 and webhook requests: normalized GraphQL fixtures and
-  signature/dedupe tests pass; no live token or deployed receiver was used.
+- Live GitHub API calls: no user credential was provided. Transport and error
+  paths are covered by local fakes/fixtures; live content is not claimed as
+  verified.
+- Live provider calls: no paid/external credentials were provided.
+- Manual native visual walkthrough, window-specific screenshot capture,
+  platform screen-reader accessible-name/focus checks, and second-person
+  usability tasks on a display-enabled host: pending. Headless egui regression
+  frames cover geometry/focus/reachability only.
+- Notarization/code signing and macOS `.app` launch validation: unavailable on
+  this Windows host; existing packaging script retained.
+- Live Docker/Podman execution and native OS notification delivery: not verified
+  on this host; the UI labels unavailable native delivery rather than faking it.
+- Live Projects v2 GraphQL requests and deployed webhook receiver: fixture and
+  signature/dedupe tests pass; no live token or deployment was used.
 
 ## Regression notes
 
-- A first integration run caught a review-run foreign-key/idempotency defect.
-  The fix preserves the first run ID per `(pull_request, head_sha)` and updates
-  findings against it.
-- A first run also caught cost-column decoding and FTS integrity issues.
-  `COALESCE` is now cast to REAL; FTS has a relational source mirror and an
-  explicit rebuild/recovery path.
-
+- Migration upgrade test assertion advanced from schema version 4 to 5 after
+  adding the additive `pr_observations` table; all other baseline tests pass
+  unchanged.
+- Existing overview metrics were replaced by the scoped attention queue while
+  keeping brief generation in Activity and repository health in Repositories;
+  service functions were retained.
+- `Store::pull_requests` and `count_pull_requests` now share one predicate
+  builder and bind order (repository, optional account scope, stale cutoff,
+  author/reviewer, search patterns, then page only for rows) with an ID
+  tiebreaker.
+- Review notes and privacy boundaries are unchanged: demo writes remain blocked,
+  AI remains opt-in per action, and destructive deletion still requires typed
+  confirmation.
