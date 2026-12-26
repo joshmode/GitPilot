@@ -46,7 +46,12 @@ impl GitHubClient {
         let base_url = base_url.unwrap_or_else(|| "https://api.github.com".into());
         let parsed = Url::parse(&base_url)
             .map_err(|error| GitPilotError::InvalidInput(format!("invalid GitHub URL: {error}")))?;
-        if parsed.scheme() != "https" {
+        let loopback_allowed = cfg!(test)
+            && parsed.scheme() == "http"
+            && parsed
+                .host_str()
+                .is_some_and(|host| host == "127.0.0.1" || host == "localhost");
+        if parsed.scheme() != "https" && !loopback_allowed {
             return Err(GitPilotError::InvalidInput(
                 "GitHub API endpoints must use HTTPS".into(),
             ));
@@ -860,7 +865,7 @@ pub struct WireCheckResponse {
     pub check_runs: Vec<WireCheck>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct WireReview {
     pub id: u64,
     pub user: Option<WireOwner>,
@@ -1976,6 +1981,30 @@ impl GitHubService {
             }
         }
         let etag = self.store.repository_etag(&repo.id, "prs").await?;
+        // Cached PRs whose current head lacks a successful check or review
+        // observation force a detail refresh instead of accepting a list-only
+        // 304. This only runs on an explicit sync, never per rendered frame.
+        let cached_prs = self
+            .store
+            .pull_requests(&PrFilter {
+                repository_id: Some(repo.id.clone()),
+                limit: 500,
+                ..Default::default()
+            })
+            .await?;
+        let observation_map = self.store.observation_map(Some(&repo.id)).await?;
+        let incomplete_details = cached_prs.iter().any(|pr| {
+            pr.origin == DataOrigin::GitHub
+                && !pr.merged
+                && observation_map
+                    .get(&pr.id)
+                    .is_none_or(|observation| !observation.is_complete())
+        });
+        let conditional_etag = if incomplete_details {
+            None
+        } else {
+            etag.as_deref()
+        };
         let (pr_items, pr_etag, prs_not_modified): (Vec<WirePr>, Option<String>, bool) = client
             .get_all_pages(
                 &format!(
@@ -1983,7 +2012,7 @@ impl GitHubService {
                     repo.owner, repo.name
                 ),
                 5,
-                etag.as_deref(),
+                conditional_etag,
                 cancel,
             )
             .await?;
@@ -1991,8 +2020,10 @@ impl GitHubService {
             summary.prs_not_modified = true;
         } else {
             for wire in pr_items {
-                let pr = self.normalize_pr(repo, &wire, &client, cancel).await?;
-                self.store.upsert_pull_request(&pr).await?;
+                let normalized = self.normalize_pr(repo, &wire, &client, cancel).await?;
+                self.store
+                    .upsert_pull_request_with_observations(&normalized.pr, &normalized.observations)
+                    .await?;
                 summary.prs += 1;
             }
             self.store
@@ -2040,11 +2071,13 @@ impl GitHubService {
             .await
             .unwrap_or_default();
         for wire in merged.into_iter().filter(|pr| pr.merged_at.is_some()) {
-            if let Ok(pr) = self.normalize_pr(repo, &wire, &client, cancel).await {
-                let mut pr = pr;
+            if let Ok(normalized) = self.normalize_pr(repo, &wire, &client, cancel).await {
+                let mut pr = normalized.pr;
                 pr.state = "closed".into();
                 pr.merged = true;
-                self.store.upsert_pull_request(&pr).await?;
+                self.store
+                    .upsert_pull_request_with_observations(&pr, &normalized.observations)
+                    .await?;
                 summary.prs += 1;
             }
         }
@@ -2317,7 +2350,7 @@ impl GitHubService {
         wire: &WirePr,
         client: &GitHubClient,
         cancel: &CancellationToken,
-    ) -> Result<PullRequest> {
+    ) -> Result<NormalizedPullRequest> {
         // List responses omit diff size and can have stale mergeability. Fetch
         // the authoritative PR detail before persisting cockpit metrics.
         let detail = client
@@ -2329,31 +2362,37 @@ impl GitHubService {
             .ok()
             .flatten();
         let wire = detail.as_ref().unwrap_or(wire);
-        let checks = client
+        let pr_id = format!("gh-pr-{}", wire.id);
+        let head_sha = wire.head.sha.clone();
+        let observed_at = Utc::now();
+        let checks_result = client
             .get_optional_json::<WireCheckResponse>(&format!(
                 "/repos/{}/{}/commits/{}/check-runs",
-                repo.owner, repo.name, wire.head.sha
+                repo.owner, repo.name, head_sha
             ))
-            .await
-            .unwrap_or(None);
-        let check_state = checks
-            .as_ref()
-            .map(|response| {
-                if response.check_runs.iter().any(|c| {
-                    c.conclusion.as_deref() == Some("failure")
-                        || c.conclusion.as_deref() == Some("timed_out")
-                }) {
-                    CheckState::Failure
-                } else if response.check_runs.iter().any(|c| c.status != "completed") {
-                    CheckState::Pending
-                } else if response.check_runs.is_empty() {
-                    CheckState::Missing
-                } else {
-                    CheckState::Success
-                }
-            })
-            .unwrap_or(CheckState::Missing);
-        let reviews = client
+            .await;
+        if matches!(checks_result, Err(GitPilotError::Cancelled)) {
+            return Err(GitPilotError::Cancelled);
+        }
+        let checks = match checks_result {
+            Ok(Some(response)) => Some(response),
+            // A 404 or denied/errored response means checks are unavailable,
+            // never a verified pass or an empty successful result.
+            Ok(None) | Err(_) => None,
+        };
+        let checks_known = checks.is_some();
+        let check_state = if let Some(response) = checks.as_ref() {
+            check_state_from_response(response)
+        } else {
+            self.store
+                .observation_summary(&repo.id, &pr_id, &head_sha, "checks")
+                .await
+                .ok()
+                .flatten()
+                .and_then(|summary| parse_check_summary(&summary))
+                .unwrap_or(CheckState::Missing)
+        };
+        let reviews_result = client
             .get_paged::<WireReview>(
                 &format!(
                     "/repos/{}/{}/pulls/{}/reviews?per_page=100",
@@ -2362,18 +2401,60 @@ impl GitHubService {
                 4,
                 cancel,
             )
-            .await
-            .unwrap_or_default();
+            .await;
+        if matches!(reviews_result, Err(GitPilotError::Cancelled)) {
+            return Err(GitPilotError::Cancelled);
+        }
+        let reviews = match reviews_result {
+            Ok(rows) => Some(rows),
+            Err(_) => None,
+        };
+        let reviews_known = reviews.is_some();
         let review_pairs: Vec<_> = reviews
+            .as_deref()
+            .unwrap_or_default()
             .iter()
             .map(|review| (review.state.clone(), review.commit_id.clone()))
             .collect();
-        let review_state = match review_decision(&review_pairs, &wire.head.sha) {
-            ReviewDecision::Approved => ReviewState::Approved,
-            ReviewDecision::ChangesRequested => ReviewState::ChangesRequested,
-            ReviewDecision::Pending => ReviewState::Pending,
-            ReviewDecision::None => ReviewState::None,
+        let review_state = if reviews.is_some() {
+            match review_decision(&review_pairs, &head_sha) {
+                ReviewDecision::Approved => ReviewState::Approved,
+                ReviewDecision::ChangesRequested => ReviewState::ChangesRequested,
+                ReviewDecision::Pending => ReviewState::Pending,
+                ReviewDecision::None => ReviewState::None,
+            }
+        } else {
+            self.store
+                .observation_summary(&repo.id, &pr_id, &head_sha, "reviews")
+                .await
+                .ok()
+                .flatten()
+                .and_then(|summary| parse_review_summary(&summary))
+                // Unavailable review data is never reported as "no reviews".
+                .unwrap_or(ReviewState::Pending)
         };
+        let observations = vec![
+            PrObservation {
+                repository_id: repo.id.clone(),
+                pr_id: pr_id.clone(),
+                head_sha: head_sha.clone(),
+                source: "checks".into(),
+                last_attempt_at: observed_at,
+                success: checks_known,
+                last_success_at: checks_known.then_some(observed_at),
+                summary: checks_known.then(|| check_summary(check_state).to_string()),
+            },
+            PrObservation {
+                repository_id: repo.id.clone(),
+                pr_id: pr_id.clone(),
+                head_sha: head_sha.clone(),
+                source: "reviews".into(),
+                last_attempt_at: observed_at,
+                success: reviews_known,
+                last_success_at: reviews_known.then_some(observed_at),
+                summary: reviews_known.then(|| review_summary(review_state).to_string()),
+            },
+        ];
         let pr_commits = client
             .get_paged::<WireCommit>(
                 &format!(
@@ -2385,6 +2466,7 @@ impl GitHubService {
             )
             .await
             .unwrap_or_default();
+        let reviews_for_comments = reviews.clone().unwrap_or_default();
         for commit in pr_commits {
             self.store
                 .upsert_commit(&Commit {
@@ -2420,7 +2502,6 @@ impl GitHubService {
             _ if wire.mergeable == Some(false) => MergeableState::Conflicting,
             _ => MergeableState::Unknown,
         };
-        let pr_id = format!("gh-pr-{}", wire.id);
         if let Some(checks) = checks {
             for check in checks.check_runs {
                 let state = match check.conclusion.as_deref() {
@@ -2434,7 +2515,7 @@ impl GitHubService {
                     .upsert_check(&CheckRun {
                         id: format!("gh-check-{}", check.id),
                         pull_request_id: Some(pr_id.clone()),
-                        commit_sha: wire.head.sha.clone(),
+                        commit_sha: head_sha.clone(),
                         name: check.name,
                         state,
                         conclusion: check.conclusion,
@@ -2475,7 +2556,7 @@ impl GitHubService {
                 })
                 .await?;
         }
-        let reviews_comments: Vec<ReviewComment> = reviews
+        let reviews_comments: Vec<ReviewComment> = reviews_for_comments
             .into_iter()
             .filter(|review| review.body.as_deref().is_some_and(|b| !b.trim().is_empty()))
             .map(|review| ReviewComment {
@@ -2548,56 +2629,119 @@ impl GitHubService {
             wire.changed_files.unwrap_or(0),
             &diff_files,
         );
-        Ok(PullRequest {
-            id: pr_id,
-            repository_id: repo.id.clone(),
-            repository_name: repo.full_name.clone(),
-            number: wire.number,
-            title: wire.title.clone(),
-            body: wire.body.clone().unwrap_or_default(),
-            author: wire
-                .user
-                .as_ref()
-                .map(|u| u.login.clone())
-                .unwrap_or_else(|| "ghost".into()),
-            state: wire.state.clone(),
-            draft: wire.draft.unwrap_or(false),
-            merged: wire.merged.unwrap_or(false) || wire.merged_at.is_some(),
-            mergeable,
-            created_at: iso(wire.created_at.clone()),
-            updated_at: iso(wire.updated_at.clone()),
-            merged_at: wire.merged_at.clone().map(iso),
-            base_ref: wire.base.git_ref.clone(),
-            head_ref: wire.head.git_ref.clone(),
-            base_sha: wire.base.sha.clone(),
-            head_sha: wire.head.sha.clone(),
-            additions: wire.additions.unwrap_or(0),
-            deletions: wire.deletions.unwrap_or(0),
-            changed_files: wire.changed_files.unwrap_or(diff_files.len() as i64),
-            commit_count: wire.commits.unwrap_or(0),
-            review_state,
-            check_state,
-            labels: wire.labels.iter().map(|l| l.name.clone()).collect(),
-            assignees: wire
-                .assignees
-                .clone()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|u| u.login)
-                .collect(),
-            requested_reviewers: wire
-                .requested_reviewers
-                .clone()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|u| u.login)
-                .collect(),
-            milestone: wire.milestone.as_ref().map(|m| m.title.clone()),
-            html_url: wire.html_url.clone(),
-            risk_score: risk,
-            synced_at: Utc::now(),
-            origin: DataOrigin::GitHub,
+        Ok(NormalizedPullRequest {
+            pr: PullRequest {
+                id: pr_id,
+                repository_id: repo.id.clone(),
+                repository_name: repo.full_name.clone(),
+                number: wire.number,
+                title: wire.title.clone(),
+                body: wire.body.clone().unwrap_or_default(),
+                author: wire
+                    .user
+                    .as_ref()
+                    .map(|u| u.login.clone())
+                    .unwrap_or_else(|| "ghost".into()),
+                state: wire.state.clone(),
+                draft: wire.draft.unwrap_or(false),
+                merged: wire.merged.unwrap_or(false) || wire.merged_at.is_some(),
+                mergeable,
+                created_at: iso(wire.created_at.clone()),
+                updated_at: iso(wire.updated_at.clone()),
+                merged_at: wire.merged_at.clone().map(iso),
+                base_ref: wire.base.git_ref.clone(),
+                head_ref: wire.head.git_ref.clone(),
+                base_sha: wire.base.sha.clone(),
+                head_sha: head_sha.clone(),
+                additions: wire.additions.unwrap_or(0),
+                deletions: wire.deletions.unwrap_or(0),
+                changed_files: wire.changed_files.unwrap_or(diff_files.len() as i64),
+                commit_count: wire.commits.unwrap_or(0),
+                review_state,
+                check_state,
+                labels: wire.labels.iter().map(|l| l.name.clone()).collect(),
+                assignees: wire
+                    .assignees
+                    .clone()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|u| u.login)
+                    .collect(),
+                requested_reviewers: wire
+                    .requested_reviewers
+                    .clone()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|u| u.login)
+                    .collect(),
+                milestone: wire.milestone.as_ref().map(|m| m.title.clone()),
+                html_url: wire.html_url.clone(),
+                risk_score: risk,
+                synced_at: observed_at,
+                origin: DataOrigin::GitHub,
+            },
+            observations,
         })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct NormalizedPullRequest {
+    pr: PullRequest,
+    observations: Vec<PrObservation>,
+}
+
+fn check_state_from_response(response: &WireCheckResponse) -> CheckState {
+    if response.check_runs.iter().any(|c| {
+        c.conclusion.as_deref() == Some("failure") || c.conclusion.as_deref() == Some("timed_out")
+    }) {
+        CheckState::Failure
+    } else if response.check_runs.iter().any(|c| c.status != "completed") {
+        CheckState::Pending
+    } else if response.check_runs.is_empty() {
+        CheckState::Missing
+    } else {
+        CheckState::Success
+    }
+}
+
+fn check_summary(state: CheckState) -> &'static str {
+    match state {
+        CheckState::Success => "success",
+        CheckState::Failure => "failure",
+        CheckState::Pending => "pending",
+        CheckState::Neutral => "neutral",
+        CheckState::Missing => "missing",
+    }
+}
+
+fn parse_check_summary(value: &str) -> Option<CheckState> {
+    match value {
+        "success" => Some(CheckState::Success),
+        "failure" => Some(CheckState::Failure),
+        "pending" => Some(CheckState::Pending),
+        "neutral" => Some(CheckState::Neutral),
+        "missing" => Some(CheckState::Missing),
+        _ => None,
+    }
+}
+
+fn review_summary(state: ReviewState) -> &'static str {
+    match state {
+        ReviewState::Approved => "approved",
+        ReviewState::ChangesRequested => "changes_requested",
+        ReviewState::Pending => "pending",
+        ReviewState::None => "none",
+    }
+}
+
+fn parse_review_summary(value: &str) -> Option<ReviewState> {
+    match value {
+        "approved" => Some(ReviewState::Approved),
+        "changes_requested" => Some(ReviewState::ChangesRequested),
+        "pending" => Some(ReviewState::Pending),
+        "none" => Some(ReviewState::None),
+        _ => None,
     }
 }
 
@@ -2750,5 +2894,244 @@ mod tests {
             validate_github_host("GITHUB.EXAMPLE.COM").unwrap(),
             "github.example.com"
         );
+    }
+
+    async fn spawn_fake_github(deny_checks: bool, deny_reviews: bool) -> String {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::http::{StatusCode, Uri};
+        use axum::response::IntoResponse;
+        use axum::routing::any;
+
+        async fn handler(
+            State((deny_checks, deny_reviews)): State<(bool, bool)>,
+            uri: Uri,
+        ) -> axum::response::Response {
+            let path = uri.path();
+            if path.ends_with("/check-runs") {
+                if deny_checks {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(serde_json::json!({"message": "Resource not accessible"})),
+                    )
+                        .into_response();
+                }
+                return (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({"total_count": 0, "check_runs": []})),
+                )
+                    .into_response();
+            }
+            if path.contains("/reviews") {
+                if deny_reviews {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(serde_json::json!({"message": "Resource not accessible"})),
+                    )
+                        .into_response();
+                }
+                return (StatusCode::OK, axum::Json(serde_json::json!([]))).into_response();
+            }
+            (StatusCode::OK, axum::Json(serde_json::json!([]))).into_response()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake GitHub");
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/{*path}", any(handler))
+            .with_state((deny_checks, deny_reviews));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    fn fake_wire_pr(number: i64, head_sha: &str) -> WirePr {
+        serde_json::from_value(serde_json::json!({
+            "id": 700 + number,
+            "number": number,
+            "title": "Observation probe",
+            "body": "Probe body",
+            "state": "open",
+            "draft": false,
+            "merged": false,
+            "mergeable": true,
+            "mergeable_state": "clean",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-02T00:00:00Z",
+            "merged_at": null,
+            "additions": 4,
+            "deletions": 1,
+            "changed_files": 1,
+            "html_url": "https://github.com/acme/repo/pull/1",
+            "user": {"login": "maya", "id": 1},
+            "base": {"ref": "main", "sha": "base-sha"},
+            "head": {"ref": "feature/probe", "sha": head_sha},
+            "labels": [],
+            "assignees": [],
+            "requested_reviewers": [],
+            "milestone": null,
+            "commits": 1
+        }))
+        .expect("wire PR fixture")
+    }
+
+    async fn observation_service(
+        base_url: &str,
+    ) -> (
+        GitHubService,
+        crate::domain::Repository,
+        crate::domain::PullRequest,
+    ) {
+        use crate::credentials::{CredentialStore, MemoryStore};
+        let store = Store::open_in_memory().await.unwrap();
+        let now = Utc::now();
+        store
+            .upsert_account(&Account {
+                id: "acct-local".into(),
+                login: "maya".into(),
+                host: "local".into(),
+                avatar_url: None,
+                connected_at: now,
+                last_validated_at: Some(now),
+            })
+            .await
+            .unwrap();
+        let repo = crate::domain::Repository {
+            id: "repo-local".into(),
+            account_id: "acct-local".into(),
+            owner: "acme".into(),
+            name: "repo".into(),
+            full_name: "acme/repo".into(),
+            description: None,
+            default_branch: "main".into(),
+            private: false,
+            archived: false,
+            stars: 0,
+            open_issues: 0,
+            html_url: "https://github.com/acme/repo".into(),
+            language: None,
+            pushed_at: Some(now),
+            updated_at: now,
+            favorite: false,
+            workspace: None,
+            origin: DataOrigin::GitHub,
+        };
+        store.upsert_repository(&repo).await.unwrap();
+        let pr = PullRequest {
+            id: "gh-pr-701".into(),
+            repository_id: repo.id.clone(),
+            repository_name: repo.full_name.clone(),
+            number: 1,
+            title: "Observation probe".into(),
+            body: String::new(),
+            author: "maya".into(),
+            state: "open".into(),
+            draft: false,
+            merged: false,
+            mergeable: MergeableState::Mergeable,
+            created_at: now,
+            updated_at: now,
+            merged_at: None,
+            base_ref: "main".into(),
+            head_ref: "feature/probe".into(),
+            base_sha: "base-sha".into(),
+            head_sha: "head-1".into(),
+            additions: 0,
+            deletions: 0,
+            changed_files: 0,
+            commit_count: 0,
+            review_state: ReviewState::Pending,
+            check_state: CheckState::Missing,
+            labels: vec![],
+            assignees: vec![],
+            requested_reviewers: vec![],
+            milestone: None,
+            html_url: "https://github.com/acme/repo/pull/1".into(),
+            risk_score: 0,
+            synced_at: now,
+            origin: DataOrigin::GitHub,
+        };
+        let creds = Arc::new(MemoryStore::new());
+        creds
+            .set(
+                crate::credentials::CredentialKind::GitHub,
+                "acct-local",
+                "token",
+            )
+            .unwrap();
+        let service = GitHubService::new(store, creds);
+        let client = GitHubClient::new("token", Some(base_url.to_string())).unwrap();
+        service
+            .client_cache
+            .lock()
+            .insert("acct-local:local".into(), client);
+        (service, repo, pr)
+    }
+
+    #[tokio::test]
+    async fn observation_denied_check_fetch_never_fabricates_a_pass() {
+        let base_url = spawn_fake_github(true, false).await;
+        let (service, repo, _) = observation_service(&base_url).await;
+        let client = service.client_for("acct-local", "local").unwrap();
+        let cancel = CancellationToken::new();
+        let normalized = service
+            .normalize_pr(&repo, &fake_wire_pr(1, "head-1"), &client, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(normalized.pr.check_state, CheckState::Missing);
+        assert_ne!(normalized.pr.check_state, CheckState::Success);
+        let checks = normalized
+            .observations
+            .iter()
+            .find(|row| row.source == "checks")
+            .unwrap();
+        let reviews = normalized
+            .observations
+            .iter()
+            .find(|row| row.source == "reviews")
+            .unwrap();
+        assert!(!checks.success);
+        assert!(checks.last_success_at.is_none());
+        assert!(reviews.success);
+        assert_eq!(reviews.summary.as_deref(), Some("none"));
+        service
+            .store
+            .upsert_pull_request_with_observations(&normalized.pr, &normalized.observations)
+            .await
+            .unwrap();
+        let stored = service.store.observation_for(&normalized.pr).await.unwrap();
+        assert!(!stored.checks_known);
+        assert!(stored.reviews_known);
+    }
+
+    #[tokio::test]
+    async fn observation_empty_check_runs_are_known_and_failed_reviews_are_unavailable() {
+        let base_url = spawn_fake_github(false, true).await;
+        let (service, repo, _) = observation_service(&base_url).await;
+        let client = service.client_for("acct-local", "local").unwrap();
+        let cancel = CancellationToken::new();
+        let normalized = service
+            .normalize_pr(&repo, &fake_wire_pr(2, "head-2"), &client, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(normalized.pr.check_state, CheckState::Missing);
+        assert_eq!(normalized.pr.review_state, ReviewState::Pending);
+        let checks = normalized
+            .observations
+            .iter()
+            .find(|row| row.source == "checks")
+            .unwrap();
+        let reviews = normalized
+            .observations
+            .iter()
+            .find(|row| row.source == "reviews")
+            .unwrap();
+        assert!(checks.success);
+        assert_eq!(checks.summary.as_deref(), Some("missing"));
+        assert!(!reviews.success);
+        assert!(reviews.last_success_at.is_none());
     }
 }

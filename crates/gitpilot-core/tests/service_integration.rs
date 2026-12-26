@@ -88,7 +88,7 @@ async fn migration_upgrades_an_existing_v1_database() {
         .fetch_one(reopened.pool())
         .await
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     let hash_columns: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_table_info('knowledge_records') WHERE name = 'content_hash'",
     )
@@ -945,4 +945,351 @@ async fn pr_filter_recently_merged_is_explicit() {
         .await
         .unwrap();
     assert!(rows.iter().all(|r| r.merged));
+}
+
+fn live_pr_fixture(id: &str, repo_id: &str, number: i64) -> gitpilot_core::PullRequest {
+    let now = chrono::Utc::now();
+    gitpilot_core::PullRequest {
+        id: id.into(),
+        repository_id: repo_id.into(),
+        repository_name: "acme/control-plane".into(),
+        number,
+        title: "Live observation probe".into(),
+        body: String::new(),
+        author: "maya".into(),
+        state: "open".into(),
+        draft: false,
+        merged: false,
+        mergeable: gitpilot_core::MergeableState::Mergeable,
+        created_at: now - chrono::Duration::days(2),
+        updated_at: now - chrono::Duration::hours(1),
+        merged_at: None,
+        base_ref: "main".into(),
+        head_ref: "feature/observation".into(),
+        base_sha: "base".into(),
+        head_sha: "head-a".into(),
+        additions: 10,
+        deletions: 2,
+        changed_files: 1,
+        commit_count: 1,
+        review_state: gitpilot_core::ReviewState::None,
+        check_state: gitpilot_core::CheckState::Success,
+        labels: vec![],
+        assignees: vec![],
+        requested_reviewers: vec![],
+        milestone: None,
+        html_url: "https://github.com/acme/control-plane/pull/7".into(),
+        risk_score: 1,
+        synced_at: now,
+        origin: gitpilot_core::DataOrigin::GitHub,
+    }
+}
+
+fn live_repo_fixture(account_id: &str, id: &str, name: &str) -> gitpilot_core::Repository {
+    let now = chrono::Utc::now();
+    gitpilot_core::Repository {
+        id: id.into(),
+        account_id: account_id.into(),
+        owner: "acme".into(),
+        name: name.into(),
+        full_name: format!("acme/{name}"),
+        description: None,
+        default_branch: "main".into(),
+        private: false,
+        archived: false,
+        stars: 1,
+        open_issues: 0,
+        html_url: format!("https://github.com/acme/{name}"),
+        language: Some("Rust".into()),
+        pushed_at: Some(now),
+        updated_at: now,
+        favorite: false,
+        workspace: None,
+        origin: gitpilot_core::DataOrigin::GitHub,
+    }
+}
+
+#[tokio::test]
+async fn observation_successful_empty_reviews_are_known_and_verified() {
+    let temp = TempDir::new().unwrap();
+    let service = demo_service(&temp).await;
+    let account = service.store.accounts().await.unwrap().remove(0);
+    let repo = live_repo_fixture(&account.id, "live-repo-1", "obs-control-plane-1");
+    service.store.upsert_repository(&repo).await.unwrap();
+    let mut pr = live_pr_fixture("live-pr-1", &repo.id, 7);
+    // Legacy/live rows with no provenance cannot be treated as verified.
+    service.store.upsert_pull_request(&pr).await.unwrap();
+    let unknown = service.store.observation_for(&pr).await.unwrap();
+    assert!(!unknown.checks_known);
+    assert!(!unknown.reviews_known);
+    let now = chrono::Utc::now();
+    let observations = vec![
+        gitpilot_core::PrObservation {
+            repository_id: repo.id.clone(),
+            pr_id: pr.id.clone(),
+            head_sha: pr.head_sha.clone(),
+            source: "checks".into(),
+            last_attempt_at: now,
+            success: true,
+            last_success_at: Some(now),
+            summary: Some("missing".into()),
+        },
+        gitpilot_core::PrObservation {
+            repository_id: repo.id.clone(),
+            pr_id: pr.id.clone(),
+            head_sha: pr.head_sha.clone(),
+            source: "reviews".into(),
+            last_attempt_at: now,
+            success: true,
+            last_success_at: Some(now),
+            summary: Some("none".into()),
+        },
+    ];
+    service
+        .store
+        .upsert_pull_request_with_observations(&pr, &observations)
+        .await
+        .unwrap();
+    let known = service.store.observation_for(&pr).await.unwrap();
+    assert!(known.checks_known);
+    assert!(known.reviews_known);
+    let records = service.store.pr_observations(&pr.id).await.unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().all(|row| row.success));
+    let detail = service.pr_detail(&pr.id).await.unwrap();
+    assert!(detail.observation.is_complete());
+    assert_eq!(detail.observations.len(), 2);
+    pr.review_state = gitpilot_core::ReviewState::None;
+    service.store.upsert_pull_request(&pr).await.unwrap();
+}
+
+#[tokio::test]
+async fn observation_failure_preserves_prior_evidence_and_new_head_is_unknown() {
+    let temp = TempDir::new().unwrap();
+    let service = demo_service(&temp).await;
+    let account = service.store.accounts().await.unwrap().remove(0);
+    let repo = live_repo_fixture(&account.id, "live-repo-2", "obs-control-plane-2");
+    service.store.upsert_repository(&repo).await.unwrap();
+    let pr = live_pr_fixture("live-pr-2", &repo.id, 8);
+    service.store.upsert_pull_request(&pr).await.unwrap();
+    let first = chrono::Utc::now() - chrono::Duration::hours(2);
+    let second = chrono::Utc::now() - chrono::Duration::minutes(5);
+    let ok = vec![
+        gitpilot_core::PrObservation {
+            repository_id: repo.id.clone(),
+            pr_id: pr.id.clone(),
+            head_sha: pr.head_sha.clone(),
+            source: "checks".into(),
+            last_attempt_at: first,
+            success: true,
+            last_success_at: Some(first),
+            summary: Some("failure".into()),
+        },
+        gitpilot_core::PrObservation {
+            repository_id: repo.id.clone(),
+            pr_id: pr.id.clone(),
+            head_sha: pr.head_sha.clone(),
+            source: "reviews".into(),
+            last_attempt_at: first,
+            success: true,
+            last_success_at: Some(first),
+            summary: Some("changes_requested".into()),
+        },
+    ];
+    service
+        .store
+        .upsert_pull_request_with_observations(&pr, &ok)
+        .await
+        .unwrap();
+    let failed = vec![
+        gitpilot_core::PrObservation {
+            repository_id: repo.id.clone(),
+            pr_id: pr.id.clone(),
+            head_sha: pr.head_sha.clone(),
+            source: "checks".into(),
+            last_attempt_at: second,
+            success: false,
+            last_success_at: None,
+            summary: None,
+        },
+        gitpilot_core::PrObservation {
+            repository_id: repo.id.clone(),
+            pr_id: pr.id.clone(),
+            head_sha: pr.head_sha.clone(),
+            source: "reviews".into(),
+            last_attempt_at: second,
+            success: false,
+            last_success_at: None,
+            summary: None,
+        },
+    ];
+    service
+        .store
+        .upsert_pull_request_with_observations(&pr, &failed)
+        .await
+        .unwrap();
+    let current = service.store.observation_for(&pr).await.unwrap();
+    assert!(!current.checks_known);
+    assert!(!current.reviews_known);
+    let records = service.store.pr_observations(&pr.id).await.unwrap();
+    let checks = records.iter().find(|row| row.source == "checks").unwrap();
+    assert!(!checks.success);
+    assert_eq!(checks.last_attempt_at, second);
+    assert_eq!(checks.last_success_at, Some(first));
+    assert_eq!(checks.summary.as_deref(), Some("failure"));
+    let prior = service
+        .store
+        .prior_observations(&pr.id, &pr.head_sha)
+        .await
+        .unwrap();
+    assert_eq!(prior.len(), 2);
+    let mut new_head = pr.clone();
+    new_head.head_sha = "head-b".into();
+    service.store.upsert_pull_request(&new_head).await.unwrap();
+    let after_head = service.store.observation_for(&new_head).await.unwrap();
+    assert!(!after_head.checks_known);
+    assert!(!after_head.reviews_known);
+    assert!(
+        service
+            .store
+            .observation_map(Some(&repo.id))
+            .await
+            .unwrap()
+            .get(&new_head.id)
+            .is_some_and(|obs| !obs.checks_known && !obs.reviews_known)
+    );
+}
+
+#[tokio::test]
+async fn observation_v4_upgrade_and_fresh_profiles_reopen_safely() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("upgrade.sqlite");
+    {
+        let store = gitpilot_core::store::Store::open(&path).await.unwrap();
+        let now = chrono::Utc::now();
+        store
+            .upsert_account(&gitpilot_core::Account {
+                id: "acct-upgrade".into(),
+                login: "maya".into(),
+                host: "github.com".into(),
+                avatar_url: None,
+                connected_at: now,
+                last_validated_at: Some(now),
+            })
+            .await
+            .unwrap();
+        let repo = live_repo_fixture("acct-upgrade", "upgrade-repo", "obs-upgrade");
+        store.upsert_repository(&repo).await.unwrap();
+        let pr = live_pr_fixture("upgrade-pr", &repo.id, 9);
+        store.upsert_pull_request(&pr).await.unwrap();
+        // Simulate a v4 cache that has never recorded observations.
+        sqlx::query("DROP TABLE pr_observations")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM schema_migrations WHERE version = 5")
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+    let reopened = gitpilot_core::store::Store::open(&path).await.unwrap();
+    let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations")
+        .fetch_one(reopened.pool())
+        .await
+        .unwrap();
+    assert_eq!(version, 5);
+    let pr = reopened.pull_request("upgrade-pr").await.unwrap();
+    let observation = reopened.observation_for(&pr).await.unwrap();
+    assert!(!observation.checks_known);
+    assert!(!observation.reviews_known);
+    drop(reopened);
+    // Reopening an already upgraded profile remains safe and idempotent.
+    let again = gitpilot_core::store::Store::open(&path).await.unwrap();
+    let pr = again.pull_request("upgrade-pr").await.unwrap();
+    assert!(!again.observation_for(&pr).await.unwrap().checks_known);
+    // Fresh profile in memory has the observation table and clears it on deletion.
+    let fresh = gitpilot_core::store::Store::open_in_memory().await.unwrap();
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pr_observations'",
+    )
+    .fetch_one(fresh.pool())
+    .await
+    .unwrap();
+    assert_eq!(tables, 1);
+    fresh.delete_all_user_data().await.unwrap();
+}
+
+#[tokio::test]
+async fn observation_sync_times_are_honest_and_aggregate_oldest() {
+    let temp = TempDir::new().unwrap();
+    let service = demo_service(&temp).await;
+    let account = service.store.accounts().await.unwrap().remove(0);
+    let first_repo = live_repo_fixture(&account.id, "sync-repo-1", "first");
+    let second_repo = live_repo_fixture(&account.id, "sync-repo-2", "second");
+    service.store.upsert_repository(&first_repo).await.unwrap();
+    service.store.upsert_repository(&second_repo).await.unwrap();
+    let times = service.store.repository_sync_times().await.unwrap();
+    assert_eq!(times.get(&first_repo.id), Some(&None));
+    assert_eq!(times.get(&second_repo.id), Some(&None));
+    // Demo repositories were explicitly synced; the two live repositories
+    // remain unknown, so aggregate freshness must not pretend to be fresh.
+    let dashboard = service.refresh_dashboard().await.unwrap();
+    assert!(dashboard.last_synced_at.is_none());
+    assert!(
+        dashboard
+            .health
+            .iter()
+            .find(|row| row.repository_id == first_repo.id)
+            .unwrap()
+            .last_synced_at
+            .is_none()
+    );
+    let older = chrono::Utc::now() - chrono::Duration::hours(6);
+    let newer = chrono::Utc::now() - chrono::Duration::hours(1);
+    service
+        .store
+        .mark_repository_synced(&first_repo.id, older)
+        .await
+        .unwrap();
+    service
+        .store
+        .mark_repository_synced(&second_repo.id, newer)
+        .await
+        .unwrap();
+    let dashboard = service.refresh_dashboard().await.unwrap();
+    assert!(dashboard.last_synced_at.is_some());
+    // Oldest included time wins (demo repos synced 4m ago are newer).
+    let aggregate = dashboard.last_synced_at.unwrap();
+    assert!(aggregate <= older + chrono::Duration::seconds(1));
+    assert!(
+        dashboard
+            .health
+            .iter()
+            .find(|row| row.repository_id == second_repo.id)
+            .unwrap()
+            .last_synced_at
+            .is_some()
+    );
+    let coverage = service.health().await.unwrap();
+    assert!(
+        coverage
+            .iter()
+            .any(|(label, _)| label == "Repository freshness")
+    );
+}
+
+#[tokio::test]
+async fn observation_retry_bypasses_list_only_304_for_incomplete_sources() {
+    // The bypass predicate is expressed through the store observation map:
+    // a GitHub PR without both observations is incomplete and forces a fetch.
+    let temp = TempDir::new().unwrap();
+    let service = demo_service(&temp).await;
+    let account = service.store.accounts().await.unwrap().remove(0);
+    let repo = live_repo_fixture(&account.id, "etag-repo", "obs-etag");
+    service.store.upsert_repository(&repo).await.unwrap();
+    let pr = live_pr_fixture("etag-pr", &repo.id, 10);
+    service.store.upsert_pull_request(&pr).await.unwrap();
+    let map = service.store.observation_map(Some(&repo.id)).await.unwrap();
+    let observation = map.get(&pr.id).copied().unwrap_or_default();
+    assert!(!observation.checks_known || !observation.reviews_known);
 }

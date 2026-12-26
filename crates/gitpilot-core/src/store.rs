@@ -4,6 +4,7 @@ use crate::error::{GitPilotError, Result};
 use chrono::{DateTime, Duration, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use uuid::Uuid;
@@ -12,6 +13,7 @@ const MIGRATION: &str = include_str!("../../../migrations/0001_init.sql");
 const MIGRATION_2: &str = include_str!("../../../migrations/0002_pr_commit_count.sql");
 const MIGRATION_3: &str = include_str!("../../../migrations/0003_projects_webhooks.sql");
 const MIGRATION_4: &str = include_str!("../../../migrations/0004_hybrid_retrieval.sql");
+const MIGRATION_5: &str = include_str!("../../../migrations/0005_pr_observations.sql");
 
 #[derive(Clone)]
 pub struct Store {
@@ -240,6 +242,26 @@ impl Store {
         Ok(rows.into_iter().map(repo_from_row).collect())
     }
 
+    /// Actual last successful sync times from `repositories.last_synced_at`.
+    /// A top-level push never implies a sync; unknown timestamps stay `None`.
+    pub async fn repository_sync_times(&self) -> Result<HashMap<String, Option<DateTime<Utc>>>> {
+        let rows = sqlx::query("SELECT id, last_synced_at FROM repositories")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let id: String = row.get("id");
+                let synced = row
+                    .try_get::<Option<String>, _>("last_synced_at")
+                    .ok()
+                    .flatten()
+                    .map(parse_time);
+                (id, synced)
+            })
+            .collect())
+    }
+
     pub async fn repository(&self, id: &str) -> Result<Repository> {
         let row = sqlx::query("SELECT * FROM repositories WHERE id = ?")
             .bind(id)
@@ -340,6 +362,18 @@ impl Store {
     }
 
     pub async fn upsert_pull_request(&self, pr: &PullRequest) -> Result<()> {
+        self.upsert_pull_request_with_observations(pr, &[]).await
+    }
+
+    /// Persist a pull request and its per-head observation metadata in one
+    /// transaction. Demo fixtures are explicit known data and receive
+    /// verified observation records automatically.
+    pub async fn upsert_pull_request_with_observations(
+        &self,
+        pr: &PullRequest,
+        observations: &[PrObservation],
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO pull_requests(
                id, repository_id, repository_name, number, title, body, author, state, draft,
@@ -393,8 +427,34 @@ impl Store {
         .bind(pr.risk_score)
         .bind(pr.synced_at.to_rfc3339())
         .bind(origin_str(&pr.origin))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if pr.origin == DataOrigin::Demo {
+            for (source, summary) in [
+                ("checks", check_str(pr.check_state).to_string()),
+                ("reviews", review_str(pr.review_state).to_string()),
+            ] {
+                let at = pr.synced_at;
+                upsert_observation_row(
+                    &mut tx,
+                    &PrObservation {
+                        repository_id: pr.repository_id.clone(),
+                        pr_id: pr.id.clone(),
+                        head_sha: pr.head_sha.clone(),
+                        source: source.into(),
+                        last_attempt_at: at,
+                        success: true,
+                        last_success_at: Some(at),
+                        summary: Some(summary),
+                    },
+                )
+                .await?;
+            }
+        }
+        for observation in observations {
+            upsert_observation_row(&mut tx, observation).await?;
+        }
+        tx.commit().await?;
         self.insert_search(
             "pull_request",
             &pr.id,
@@ -404,6 +464,141 @@ impl Store {
         )
         .await?;
         Ok(())
+    }
+
+    /// Raw observation history for a pull request, newest attempts first.
+    pub async fn pr_observations(&self, pr_id: &str) -> Result<Vec<PrObservation>> {
+        let rows = sqlx::query(
+            "SELECT * FROM pr_observations WHERE pr_id = ?
+             ORDER BY last_attempt_at DESC, source ASC",
+        )
+        .bind(pr_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(observation_from_row).collect())
+    }
+
+    /// Current-head observation metadata for one pull request.
+    pub async fn observation_for(&self, pr: &PullRequest) -> Result<Observation> {
+        if pr.origin == DataOrigin::Demo {
+            return Ok(Observation::verified());
+        }
+        let rows = sqlx::query(
+            "SELECT * FROM pr_observations
+             WHERE repository_id = ? AND pr_id = ? AND head_sha = ?",
+        )
+        .bind(&pr.repository_id)
+        .bind(&pr.id)
+        .bind(&pr.head_sha)
+        .fetch_all(&self.pool)
+        .await?;
+        let records: Vec<PrObservation> = rows.into_iter().map(observation_from_row).collect();
+        Ok(observation_from_records(&pr.head_sha, &pr.origin, &records))
+    }
+
+    /// Batched current-head observation lookup for a repository or the whole
+    /// cache. Keyed by pull request ID. Demo fixtures are always known.
+    pub async fn observation_map(
+        &self,
+        repository_id: Option<&str>,
+    ) -> Result<HashMap<String, Observation>> {
+        let rows = if let Some(repo) = repository_id {
+            sqlx::query(
+                "SELECT p.id AS pr_id, p.head_sha AS pr_head_sha, p.origin AS pr_origin,
+                        o.repository_id, o.head_sha AS head_sha, o.source,
+                        o.last_attempt_at, o.success, o.last_success_at, o.summary
+                 FROM pull_requests p
+                 LEFT JOIN pr_observations o
+                   ON o.repository_id = p.repository_id
+                  AND o.pr_id = p.id
+                  AND o.head_sha = p.head_sha
+                 WHERE p.repository_id = ?",
+            )
+            .bind(repo)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT p.id AS pr_id, p.head_sha AS pr_head_sha, p.origin AS pr_origin,
+                        o.repository_id, o.head_sha AS head_sha, o.source,
+                        o.last_attempt_at, o.success, o.last_success_at, o.summary
+                 FROM pull_requests p
+                 LEFT JOIN pr_observations o
+                   ON o.repository_id = p.repository_id
+                  AND o.pr_id = p.id
+                  AND o.head_sha = p.head_sha",
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+        let mut grouped: HashMap<String, (String, DataOrigin, Vec<PrObservation>)> = HashMap::new();
+        for row in rows {
+            let pr_id: String = row.get("pr_id");
+            let head_sha: String = row.get("pr_head_sha");
+            let origin = parse_origin(&row.get::<String, _>("pr_origin"));
+            let entry = grouped
+                .entry(pr_id)
+                .or_insert_with(|| (head_sha, origin, Vec::new()));
+            if row
+                .try_get::<Option<String>, _>("source")
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                entry.2.push(observation_from_row(row));
+            }
+        }
+        Ok(grouped
+            .into_iter()
+            .map(|(pr_id, (head_sha, origin, records))| {
+                (
+                    pr_id,
+                    observation_from_records(&head_sha, &origin, &records),
+                )
+            })
+            .collect())
+    }
+
+    /// Prior observation evidence for a pull request/head, kept separate from
+    /// current counts. Returns records that have at least one successful
+    /// observation with a timestamp.
+    pub async fn prior_observations(
+        &self,
+        pr_id: &str,
+        head_sha: &str,
+    ) -> Result<Vec<PrObservation>> {
+        let rows = sqlx::query(
+            "SELECT * FROM pr_observations
+             WHERE pr_id = ? AND head_sha = ? AND last_success_at IS NOT NULL
+             ORDER BY source ASC",
+        )
+        .bind(pr_id)
+        .bind(head_sha)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(observation_from_row).collect())
+    }
+
+    /// Previous observation summary for the same PR/head/source, used to
+    /// preserve evidence when a refresh fails.
+    pub async fn observation_summary(
+        &self,
+        repository_id: &str,
+        pr_id: &str,
+        head_sha: &str,
+        source: &str,
+    ) -> Result<Option<String>> {
+        let row = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT summary FROM pr_observations
+             WHERE repository_id = ? AND pr_id = ? AND head_sha = ? AND source = ?",
+        )
+        .bind(repository_id)
+        .bind(pr_id)
+        .bind(head_sha)
+        .bind(source)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.flatten())
     }
 
     pub async fn pull_requests(&self, filter: &PrFilter) -> Result<Vec<PullRequest>> {
@@ -2435,6 +2630,7 @@ impl Store {
             "milestones",
             "security_alerts",
             "branch_protection",
+            "pr_observations",
             "pull_requests",
             "repositories",
             "provider_configs",
@@ -2712,6 +2908,12 @@ async fn apply_migrations(pool: &SqlitePool) -> Result<()> {
         }
         sqlx::query(MIGRATION_4).execute(pool).await?;
     }
+    let version: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations")
+        .fetch_one(pool)
+        .await?;
+    if version.unwrap_or(0) < 5 {
+        sqlx::query(MIGRATION_5).execute(pool).await?;
+    }
     Ok(())
 }
 
@@ -2735,6 +2937,73 @@ async fn backfill_knowledge_hashes(pool: &SqlitePool) -> Result<()> {
             .await?;
     }
     Ok(())
+}
+
+async fn upsert_observation_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    observation: &PrObservation,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO pr_observations(
+           repository_id, pr_id, head_sha, source, last_attempt_at, success,
+           last_success_at, summary
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(repository_id, pr_id, head_sha, source) DO UPDATE SET
+           last_attempt_at=excluded.last_attempt_at,
+           success=excluded.success,
+           last_success_at=COALESCE(excluded.last_success_at, pr_observations.last_success_at),
+           summary=COALESCE(excluded.summary, pr_observations.summary)",
+    )
+    .bind(&observation.repository_id)
+    .bind(&observation.pr_id)
+    .bind(&observation.head_sha)
+    .bind(&observation.source)
+    .bind(observation.last_attempt_at.to_rfc3339())
+    .bind(observation.success as i64)
+    .bind(observation.last_success_at.map(|value| value.to_rfc3339()))
+    .bind(&observation.summary)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+fn observation_from_row(row: sqlx::sqlite::SqliteRow) -> PrObservation {
+    PrObservation {
+        repository_id: row.get("repository_id"),
+        pr_id: row.get("pr_id"),
+        head_sha: row.get("head_sha"),
+        source: row.get("source"),
+        last_attempt_at: parse_time(row.get("last_attempt_at")),
+        success: row.get::<i64, _>("success") != 0,
+        last_success_at: row
+            .try_get::<Option<String>, _>("last_success_at")
+            .ok()
+            .flatten()
+            .map(parse_time),
+        summary: row.try_get::<Option<String>, _>("summary").ok().flatten(),
+    }
+}
+
+/// Derive current observation availability from records for the current head.
+/// Demo fixtures are explicit known data. Live data is only known when the
+/// latest attempt for that exact head succeeded.
+pub fn observation_from_records(
+    head_sha: &str,
+    origin: &DataOrigin,
+    records: &[PrObservation],
+) -> Observation {
+    if *origin == DataOrigin::Demo {
+        return Observation::verified();
+    }
+    let source_known = |source: &str| {
+        records
+            .iter()
+            .any(|record| record.head_sha == head_sha && record.source == source && record.success)
+    };
+    Observation {
+        checks_known: source_known("checks"),
+        reviews_known: source_known("reviews"),
+    }
 }
 
 fn repo_from_row(r: sqlx::sqlite::SqliteRow) -> Repository {

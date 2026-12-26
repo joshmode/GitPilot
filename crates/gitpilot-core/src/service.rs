@@ -628,6 +628,8 @@ impl AppService {
 
     pub async fn pr_detail(&self, id: &str) -> Result<PrDetail> {
         let pr = self.store.pull_request(id).await?;
+        let observation = self.store.observation_for(&pr).await?;
+        let observations = self.store.pr_observations(id).await?;
         let checks = self.store.checks(id).await?;
         let comments = self.store.review_comments(id).await?;
         let commits = self
@@ -714,6 +716,8 @@ impl AppService {
         }
         Ok(PrDetail {
             pull_request: pr,
+            observation,
+            observations,
             checks,
             comments,
             commits,
@@ -2234,6 +2238,31 @@ impl AppService {
                     .sandbox_image
                     .unwrap_or_else(|| "(not configured)".into())
             ),
+        ));
+        let repositories = self.store.repositories().await?;
+        let sync_times = self.store.repository_sync_times().await?;
+        let freshness = intelligence::aggregate_sync_freshness(&repositories, &sync_times)
+            .map(|time| time.to_rfc3339())
+            .unwrap_or_else(|| {
+                if repositories.is_empty() {
+                    "no repositories".into()
+                } else {
+                    "unknown (some repositories never synced)".into()
+                }
+            });
+        output.push(("Repository freshness".into(), freshness));
+        let observations = self.store.observation_map(None).await?;
+        let incomplete = observations
+            .values()
+            .filter(|observation| !observation.is_complete())
+            .count();
+        output.push((
+            "Source coverage".into(),
+            if incomplete == 0 {
+                "checks and reviews observed for cached PR heads".into()
+            } else {
+                format!("{incomplete} PR head(s) have unavailable check or review evidence")
+            },
         ));
         output.push((
             "Background queue".into(),

@@ -586,9 +586,42 @@ pub struct ProjectBrief {
     pub next_steps: Vec<EvidenceStatement>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observation {
+    pub checks_known: bool,
+    pub reviews_known: bool,
+}
+
+impl Observation {
+    pub fn verified() -> Self {
+        Self {
+            checks_known: true,
+            reviews_known: true,
+        }
+    }
+
+    pub fn is_complete(self) -> bool {
+        self.checks_known && self.reviews_known
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrObservation {
+    pub repository_id: Id,
+    pub pr_id: Id,
+    pub head_sha: String,
+    pub source: String,
+    pub last_attempt_at: DateTime<Utc>,
+    pub success: bool,
+    pub last_success_at: Option<DateTime<Utc>>,
+    pub summary: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrDetail {
     pub pull_request: PullRequest,
+    pub observation: Observation,
+    pub observations: Vec<PrObservation>,
     pub checks: Vec<CheckRun>,
     pub comments: Vec<ReviewComment>,
     pub commits: Vec<Commit>,

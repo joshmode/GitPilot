@@ -4,7 +4,7 @@
 use crate::domain::*;
 use crate::error::Result;
 use crate::store::Store;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const STALE_DAYS: i64 = 14;
@@ -39,6 +39,8 @@ pub fn risk_score(additions: i64, deletions: i64, changed_files: i64, files: &[D
 
 pub async fn dashboard(store: &Store) -> Result<Dashboard> {
     let repositories = store.repositories().await?;
+    let sync_times = store.repository_sync_times().await?;
+    let observation_map = store.observation_map(None).await?;
     let all_prs = store
         .pull_requests(&PrFilter {
             limit: 500,
@@ -128,7 +130,7 @@ pub async fn dashboard(store: &Store) -> Result<Dashboard> {
             milestone_completion,
             health_score,
             security_state,
-            last_synced_at: repo.pushed_at,
+            last_synced_at: sync_times.get(&repo.id).cloned().flatten(),
         });
     }
     let mut alerts = Vec::new();
@@ -198,6 +200,26 @@ pub async fn dashboard(store: &Store) -> Result<Dashboard> {
     if health.iter().all(|h| h.milestone_completion.is_none()) {
         missing.push("No milestone-linked issues are cached for a progress ratio".into());
     }
+    if repositories
+        .iter()
+        .any(|r| sync_times.get(&r.id).is_none_or(Option::is_none))
+    {
+        missing.push("Some repositories have never completed a sync; freshness is unknown".into());
+    }
+    let incomplete_observations = all_prs
+        .iter()
+        .filter(|pr| {
+            pr.origin == DataOrigin::GitHub
+                && observation_map
+                    .get(&pr.id)
+                    .is_none_or(|observation| !observation.is_complete())
+        })
+        .count();
+    if incomplete_observations > 0 {
+        missing.push(format!(
+            "Check or review observations are unavailable for {incomplete_observations} pull request(s); counts exclude unverified reasons"
+        ));
+    }
     if repositories.iter().any(|r| r.origin == DataOrigin::Demo) {
         missing.push("Demo fixtures are active; connect GitHub for live data".into());
     }
@@ -229,14 +251,30 @@ pub async fn dashboard(store: &Store) -> Result<Dashboard> {
         health,
         alerts,
         activity,
-        last_synced_at: repositories
-            .iter()
-            .filter_map(|r| r.pushed_at)
-            .max()
-            .or(Some(now)),
+        // Aggregate freshness is only known when every included repository has
+        // an actual completed sync time; otherwise it is the oldest such time.
+        last_synced_at: aggregate_sync_freshness(&repositories, &sync_times),
         missing,
         demo: repositories.iter().any(|r| r.origin == DataOrigin::Demo),
     })
+}
+
+pub fn aggregate_sync_freshness(
+    repositories: &[Repository],
+    sync_times: &HashMap<String, Option<DateTime<Utc>>>,
+) -> Option<DateTime<Utc>> {
+    if repositories.is_empty() {
+        return None;
+    }
+    let mut oldest: Option<DateTime<Utc>> = None;
+    for repo in repositories {
+        let time = sync_times.get(&repo.id).cloned().flatten()?;
+        oldest = Some(match oldest {
+            Some(current) if current <= time => current,
+            _ => time,
+        });
+    }
+    oldest
 }
 
 fn recent_activity(
