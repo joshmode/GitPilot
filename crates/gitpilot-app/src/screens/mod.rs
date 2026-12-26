@@ -7,15 +7,20 @@ use tokio::sync::mpsc::UnboundedSender;
 
 pub mod automations;
 pub mod commits;
+pub mod diff_view;
+pub mod inspector;
 pub mod issues;
 pub mod local;
 pub mod overview;
 pub mod people;
+pub mod project_board;
 pub mod projects;
 pub mod pull_requests;
 pub mod quality;
 pub mod repositories;
+pub mod review_detail;
 pub mod settings;
+pub mod setup;
 pub mod workspace;
 
 pub fn show(
@@ -27,6 +32,21 @@ pub fn show(
     runtime: &tokio::runtime::Handle,
     tx: &UnboundedSender<UiEvent>,
 ) {
+    // The queue inspector opens a focused full item view over the originating
+    // screen. Back restores the prior screen, filters and focus.
+    if state.detail_open
+        && let Some(key) = state.selected_key.clone()
+    {
+        match key.kind {
+            gitpilot_core::WorkKind::Pr => {
+                review_detail::show(ui, state, tokens, service, runtime, tx);
+            }
+            gitpilot_core::WorkKind::Issue => {
+                inspector::show_issue_detail(ui, state, tokens, service, runtime, tx);
+            }
+        }
+        return;
+    }
     // The global search is a filter on list screens and a palette trigger in
     // the top bar; screens consume it without performing ad-hoc SQL.
     match state.screen {
@@ -42,7 +62,7 @@ pub fn show(
         Screen::Activity => projects::activity(ui, state, tokens, service, runtime, tx),
         Screen::Automations => automations::show(ui, state, tokens, service, runtime, tx),
         Screen::Settings => settings::show(ui, state, tokens, service, runtime, tx),
-        Screen::Onboarding => projects::onboarding(ui, state, tokens, service, runtime, tx),
+        Screen::Onboarding => setup::show(ui, state, tokens, service, runtime, tx),
         Screen::Health => settings::health(ui, state, tokens, service, runtime, tx),
         Screen::LocalWorkspace => local::show(ui, state, tokens, service, runtime, tx),
     }

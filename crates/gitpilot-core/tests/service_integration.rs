@@ -1293,3 +1293,380 @@ async fn observation_retry_bypasses_list_only_304_for_incomplete_sources() {
     let observation = map.get(&pr.id).copied().unwrap_or_default();
     assert!(!observation.checks_known || !observation.reviews_known);
 }
+
+fn work_list_pr(
+    id: &str,
+    repo_id: &str,
+    repo_name: &str,
+    number: i64,
+    author: &str,
+    requested_reviewers: Vec<&str>,
+    updated_at: chrono::DateTime<chrono::Utc>,
+) -> gitpilot_core::PullRequest {
+    gitpilot_core::PullRequest {
+        id: id.into(),
+        repository_id: repo_id.into(),
+        repository_name: repo_name.into(),
+        number,
+        title: format!("Work item {number}"),
+        body: format!("Body for {number}"),
+        author: author.into(),
+        state: "open".into(),
+        draft: false,
+        merged: false,
+        mergeable: gitpilot_core::MergeableState::Mergeable,
+        created_at: updated_at - chrono::Duration::days(2),
+        updated_at,
+        merged_at: None,
+        base_ref: "main".into(),
+        head_ref: format!("feature/{number}"),
+        base_sha: "base".into(),
+        head_sha: format!("head-{number}"),
+        additions: 5,
+        deletions: 1,
+        changed_files: 1,
+        commit_count: 1,
+        review_state: gitpilot_core::ReviewState::Approved,
+        check_state: gitpilot_core::CheckState::Success,
+        labels: vec![],
+        assignees: vec![],
+        requested_reviewers: requested_reviewers.into_iter().map(String::from).collect(),
+        milestone: None,
+        html_url: format!("https://github.com/{repo_name}/pull/{number}"),
+        risk_score: 0,
+        synced_at: updated_at,
+        origin: gitpilot_core::DataOrigin::Demo,
+    }
+}
+
+#[tokio::test]
+async fn work_list_mine_needs_review_and_stale_are_scoped_with_search() {
+    let temp = TempDir::new().unwrap();
+    let service = demo_service(&temp).await;
+    let now = chrono::Utc::now();
+    let stale = work_list_pr(
+        "pr-stale-900",
+        "repo-0001",
+        "acme/control-plane",
+        900,
+        "maya",
+        vec![],
+        now - chrono::Duration::days(15),
+    );
+    service.store.upsert_pull_request(&stale).await.unwrap();
+
+    let mine = service
+        .pull_requests(&PrQuery {
+            view: gitpilot_core::PrView::Mine,
+            viewer: Some("maya".into()),
+            page_size: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(mine.0.iter().all(|pr| pr.author == "maya"));
+    assert!(
+        mine.0
+            .iter()
+            .any(|pr| pr.number == 412 && pr.repository_name == "acme/control-plane")
+    );
+    assert_eq!(mine.0.len() as i64, mine.1);
+    let mine_search = service
+        .pull_requests(&PrQuery {
+            view: gitpilot_core::PrView::Mine,
+            viewer: Some("maya".into()),
+            search: "tenant".into(),
+            page_size: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(mine_search.0.len(), 1);
+    assert_eq!(mine_search.0[0].number, 412);
+
+    let review = service
+        .pull_requests(&PrQuery {
+            view: gitpilot_core::PrView::NeedsReview,
+            viewer: Some("maya".into()),
+            page_size: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(review.0.len(), 1);
+    assert_eq!(review.0[0].number, 288);
+    assert_eq!(review.0[0].repository_name, "acme/web-console");
+    assert_eq!(review.0.len() as i64, review.1);
+    let review_search = service
+        .pull_requests(&PrQuery {
+            view: gitpilot_core::PrView::NeedsReview,
+            viewer: Some("maya".into()),
+            search: "focus".into(),
+            page_size: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(review_search.0.len(), 1);
+    assert_eq!(review_search.0[0].number, 288);
+    let review_miss = service
+        .pull_requests(&PrQuery {
+            view: gitpilot_core::PrView::NeedsReview,
+            viewer: Some("maya".into()),
+            search: "no-such-term".into(),
+            page_size: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(review_miss.0.is_empty());
+    assert_eq!(review_miss.1, 0);
+
+    let stale_rows = service
+        .pull_requests(&PrQuery {
+            view: gitpilot_core::PrView::Stale,
+            search: "Work item 900".into(),
+            page_size: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(stale_rows.0.len(), 1);
+    assert_eq!(stale_rows.0[0].number, 900);
+    assert_eq!(stale_rows.0.len() as i64, stale_rows.1);
+    let stale_miss = service
+        .pull_requests(&PrQuery {
+            view: gitpilot_core::PrView::Stale,
+            search: "no-such-term".into(),
+            page_size: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(stale_miss.0.is_empty());
+    assert_eq!(stale_miss.1, 0);
+}
+
+#[tokio::test]
+async fn work_list_multiple_accounts_require_identity_and_block_scope_leaks() {
+    let temp = TempDir::new().unwrap();
+    let service = demo_service(&temp).await;
+    let now = chrono::Utc::now();
+    service
+        .store
+        .upsert_account(&gitpilot_core::Account {
+            id: "account-second".into(),
+            login: "deva".into(),
+            host: "github.com".into(),
+            avatar_url: None,
+            connected_at: now,
+            last_validated_at: Some(now),
+        })
+        .await
+        .unwrap();
+    let repo = gitpilot_core::Repository {
+        id: "repo-second".into(),
+        account_id: "account-second".into(),
+        owner: "acme".into(),
+        name: "second".into(),
+        full_name: "acme/second".into(),
+        default_branch: "main".into(),
+        description: None,
+        private: false,
+        archived: false,
+        stars: 0,
+        open_issues: 0,
+        html_url: "https://github.com/acme/second".into(),
+        language: None,
+        pushed_at: Some(now),
+        updated_at: now,
+        favorite: false,
+        workspace: None,
+        origin: gitpilot_core::DataOrigin::GitHub,
+    };
+    service.store.upsert_repository(&repo).await.unwrap();
+    let deva_pr = work_list_pr(
+        "pr-deva-1",
+        "repo-second",
+        "acme/second",
+        1,
+        "deva",
+        vec![],
+        now,
+    );
+    service.store.upsert_pull_request(&deva_pr).await.unwrap();
+    let anonymous = service
+        .pull_requests(&PrQuery {
+            view: gitpilot_core::PrView::Mine,
+            viewer: None,
+            page_size: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(anonymous.0.is_empty());
+    assert_eq!(anonymous.1, 0);
+    let deva_mine = service
+        .pull_requests(&PrQuery {
+            view: gitpilot_core::PrView::Mine,
+            viewer: Some("deva".into()),
+            page_size: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(deva_mine.0.len(), 1);
+    assert_eq!(deva_mine.0[0].author, "deva");
+    assert!(
+        deva_mine
+            .0
+            .iter()
+            .all(|pr| pr.repository_id == "repo-second")
+    );
+    assert_eq!(deva_mine.0.len() as i64, deva_mine.1);
+    let scoped = service
+        .pull_requests(&PrQuery {
+            repository_id: Some("repo-0001".into()),
+            view: gitpilot_core::PrView::Mine,
+            viewer: Some("deva".into()),
+            page_size: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!scoped.0.is_empty());
+    assert!(scoped.0.iter().all(|pr| pr.author == "maya"));
+    assert_eq!(scoped.0.len() as i64, scoped.1);
+    let deva_review = service
+        .pull_requests(&PrQuery {
+            view: gitpilot_core::PrView::NeedsReview,
+            viewer: Some("deva".into()),
+            page_size: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(deva_review.0.is_empty());
+    assert_eq!(deva_review.1, 0);
+}
+
+#[tokio::test]
+async fn work_list_pagination_boundaries_40_and_41_and_empty_response() {
+    let temp = TempDir::new().unwrap();
+    let service = demo_service(&temp).await;
+    let now = chrono::Utc::now();
+    let account = service.store.accounts().await.unwrap().remove(0);
+    let repo = gitpilot_core::Repository {
+        id: "repo-page".into(),
+        account_id: account.id,
+        owner: "acme".into(),
+        name: "page".into(),
+        full_name: "acme/page".into(),
+        default_branch: "main".into(),
+        description: None,
+        private: false,
+        archived: false,
+        stars: 0,
+        open_issues: 0,
+        html_url: "https://github.com/acme/page".into(),
+        language: None,
+        pushed_at: Some(now),
+        updated_at: now,
+        favorite: false,
+        workspace: None,
+        origin: gitpilot_core::DataOrigin::Demo,
+    };
+    service.store.upsert_repository(&repo).await.unwrap();
+    for number in 1..=40 {
+        let pr = work_list_pr(
+            &format!("pr-page-{number}"),
+            "repo-page",
+            "acme/page",
+            number,
+            "maya",
+            vec![],
+            now,
+        );
+        service.store.upsert_pull_request(&pr).await.unwrap();
+    }
+    let first = service
+        .pull_requests(&PrQuery {
+            repository_id: Some("repo-page".into()),
+            view: gitpilot_core::PrView::All,
+            page: 0,
+            page_size: 40,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.0.len(), 40);
+    assert_eq!(first.1, 40);
+    assert!(!(40 < first.1));
+    let second = service
+        .pull_requests(&PrQuery {
+            repository_id: Some("repo-page".into()),
+            view: gitpilot_core::PrView::All,
+            page: 1,
+            page_size: 40,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(second.0.is_empty());
+    assert_eq!(second.1, 40);
+    let forty_first = work_list_pr(
+        "pr-page-41",
+        "repo-page",
+        "acme/page",
+        41,
+        "maya",
+        vec![],
+        now,
+    );
+    service
+        .store
+        .upsert_pull_request(&forty_first)
+        .await
+        .unwrap();
+    let first = service
+        .pull_requests(&PrQuery {
+            repository_id: Some("repo-page".into()),
+            view: gitpilot_core::PrView::All,
+            page: 0,
+            page_size: 40,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.0.len(), 40);
+    assert_eq!(first.1, 41);
+    assert!(40 < first.1);
+    let second = service
+        .pull_requests(&PrQuery {
+            repository_id: Some("repo-page".into()),
+            view: gitpilot_core::PrView::All,
+            page: 1,
+            page_size: 40,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(second.0.len(), 1);
+    assert_eq!(second.0.len() as i64, 41 - 40);
+    let empty = service
+        .pull_requests(&PrQuery {
+            repository_id: Some("repo-page".into()),
+            view: gitpilot_core::PrView::All,
+            search: "nothing-matches-this".into(),
+            page: 0,
+            page_size: 40,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(empty.0.is_empty());
+    assert_eq!(empty.1, 0);
+    let ids_first: Vec<_> = first.0.iter().map(|pr| pr.id.clone()).collect();
+    assert_eq!(ids_first.len(), 40);
+    assert_eq!(second.0[0].id, "pr-page-1");
+}

@@ -2405,10 +2405,7 @@ impl GitHubService {
         if matches!(reviews_result, Err(GitPilotError::Cancelled)) {
             return Err(GitPilotError::Cancelled);
         }
-        let reviews = match reviews_result {
-            Ok(rows) => Some(rows),
-            Err(_) => None,
-        };
+        let reviews = reviews_result.ok();
         let reviews_known = reviews.is_some();
         let review_pairs: Vec<_> = reviews
             .as_deref()
@@ -2877,6 +2874,71 @@ mod tests {
             size: Some(3 * 1024 * 1024),
         };
         assert!(too_large.decode().is_none());
+    }
+
+    #[test]
+    fn project_ui_fixture_preserves_custom_state_and_blank_draft_url() {
+        let fixture = serde_json::json!({
+            "repositoryOwner": {
+                "projectsV2": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [{
+                        "id": "PVT_custom",
+                        "number": 12,
+                        "title": "Reliability",
+                        "shortDescription": "",
+                        "url": "https://github.com/orgs/acme/projects/12",
+                        "closed": false,
+                        "items": {
+                            "nodes": [
+                                {
+                                    "id": "PVTI_1",
+                                    "updatedAt": "2026-10-29T00:00:00Z",
+                                    "fieldValues": { "nodes": [{
+                                        "name": "In Progress",
+                                        "field": { "name": "Status" }
+                                    }]},
+                                    "content": {
+                                        "__typename": "Issue",
+                                        "id": "I_1",
+                                        "title": "Work",
+                                        "state": "OPEN",
+                                        "merged": false,
+                                        "url": "https://github.com/acme/app/issues/1",
+                                        "repository": { "nameWithOwner": "acme/app" }
+                                    }
+                                },
+                                {
+                                    "id": "PVTI_2",
+                                    "updatedAt": null,
+                                    "fieldValues": { "nodes": [{
+                                        "name": "",
+                                        "field": { "name": "Status" }
+                                    }]},
+                                    "content": {
+                                        "__typename": "DraftIssue",
+                                        "id": "DI_2",
+                                        "title": "Draft idea",
+                                        "state": null,
+                                        "merged": null,
+                                        "url": null,
+                                        "repository": null
+                                    }
+                                }
+                            ]
+                        }
+                    }]
+                }
+            }
+        });
+        let projects = normalize_projects_fixture(fixture);
+        assert_eq!(projects.len(), 1);
+        let items = &projects[0].items;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].state, "In Progress");
+        assert_eq!(items[1].content_type, "DraftIssue");
+        assert!(items[1].url.is_none());
+        assert!(items[1].repository_name.is_none());
     }
 
     #[test]

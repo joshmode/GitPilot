@@ -14,7 +14,8 @@ pub fn show(
     runtime: &tokio::runtime::Handle,
     tx: &UnboundedSender<UiEvent>,
 ) {
-    if state.automations.is_empty() {
+    if !state.automations_requested {
+        state.automations_requested = true;
         let service = Arc::clone(service);
         let tx = tx.clone();
         runtime.spawn(async move {
@@ -28,7 +29,8 @@ pub fn show(
             }
         });
     }
-    if state.webhook_events.is_empty() {
+    if !state.webhooks_requested {
+        state.webhooks_requested = true;
         let service = Arc::clone(service);
         let tx = tx.clone();
         runtime.spawn(async move {
@@ -59,10 +61,16 @@ pub fn show(
             }
         },
     );
+    components::section_header(
+        ui,
+        tokens,
+        "Rule editor",
+        Some("Drafts are never auto-approved; write actions stay permission-gated"),
+    );
     components::panel(tokens).show(ui, |ui| {
         ui.label(
             RichText::new("Automation builder")
-                .size(13.0)
+                .size(tokens.small())
                 .strong()
                 .color(tokens.text),
         );
@@ -156,6 +164,12 @@ pub fn show(
         );
     });
     ui.add_space(8.0);
+    components::section_header(
+        ui,
+        tokens,
+        "Rules and approvals",
+        Some("Draft rules run as dry-run until explicitly enabled and approved"),
+    );
     components::inset(tokens).show(ui, |ui| {
         ui.label(
             RichText::new(
@@ -374,4 +388,61 @@ fn split_csv(value: &str) -> Vec<String> {
         .filter(|item| !item.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// Distinguish a draft/dry-run rule from an approved, enabled run path.
+#[allow(dead_code)]
+pub fn automation_mode_label(automation: &gitpilot_core::Automation) -> &'static str {
+    if automation.dry_run {
+        "Draft · dry run"
+    } else if !automation.enabled {
+        "Disabled"
+    } else if automation.requires_approval {
+        "Approved runs require explicit approval"
+    } else {
+        "Enabled · runs after policy checks"
+    }
+}
+
+#[cfg(test)]
+mod secondary_ui_tests {
+    use super::*;
+    use gitpilot_core::{Automation, PermissionPolicy};
+
+    fn automation(dry_run: bool, enabled: bool, requires_approval: bool) -> Automation {
+        Automation {
+            id: "a".into(),
+            name: "Rule".into(),
+            enabled,
+            trigger: "pr_opened".into(),
+            conditions: vec![],
+            actions: vec!["create_notification".into()],
+            dry_run,
+            requires_approval,
+            repository_id: None,
+            policy: PermissionPolicy::default(),
+            budget_usd: 0.0,
+            timeout_seconds: 300,
+            created_at: chrono::Utc::now(),
+            last_run_at: None,
+        }
+    }
+
+    #[test]
+    fn secondary_ui_draft_automation_is_distinct_from_approved_run() {
+        let draft = automation(true, false, true);
+        assert_eq!(automation_mode_label(&draft), "Draft · dry run");
+        let approved = automation(false, true, true);
+        assert_eq!(
+            automation_mode_label(&approved),
+            "Approved runs require explicit approval"
+        );
+        assert_ne!(
+            automation_mode_label(&draft),
+            automation_mode_label(&approved)
+        );
+        let disabled = automation(false, false, true);
+        assert_eq!(automation_mode_label(&disabled), "Disabled");
+        assert_eq!(split_csv("a, b,,c"), vec!["a", "b", "c"]);
+    }
 }

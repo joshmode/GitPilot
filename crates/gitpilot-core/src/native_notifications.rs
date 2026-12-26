@@ -68,6 +68,7 @@ pub fn deliver(notification: &Notification) -> Result<NativeNotificationStatus> 
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn severity_prefix(severity: Severity) -> &'static str {
     match severity {
         Severity::Info => "Info",

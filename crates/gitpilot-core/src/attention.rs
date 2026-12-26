@@ -146,6 +146,9 @@ pub struct QueueRow {
     pub repository_name: String,
     pub draft: bool,
     pub requested_reviewers: Vec<String>,
+    pub assignees: Vec<String>,
+    pub milestone: Option<String>,
+    pub body: String,
     pub observation: Observation,
     pub html_url: String,
 }
@@ -205,7 +208,7 @@ impl SourceGap {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionSnapshot {
     pub rows: Vec<QueueRow>,
     pub repository_freshness: BTreeMap<String, Option<DateTime<Utc>>>,
@@ -469,6 +472,9 @@ pub(crate) async fn build_snapshot(
             repository_name,
             draft: pr.draft,
             requested_reviewers: pr.requested_reviewers.clone(),
+            assignees: pr.assignees.clone(),
+            milestone: pr.milestone.clone(),
+            body: pr.body.clone(),
             observation,
             html_url: pr.html_url.clone(),
         });
@@ -496,6 +502,9 @@ pub(crate) async fn build_snapshot(
             repository_name,
             draft: false,
             requested_reviewers: Vec::new(),
+            assignees: issue.assignees.clone(),
+            milestone: issue.milestone.clone(),
+            body: issue.body.clone(),
             observation: Observation::verified(),
             html_url: issue.html_url.clone(),
         });

@@ -15,13 +15,15 @@ pub fn show(
     runtime: &tokio::runtime::Handle,
     tx: &UnboundedSender<UiEvent>,
 ) {
-    if !state.branch_overview_repo.as_ref().is_some_and(|repo| {
-        state
-            .bootstrap
-            .repositories
-            .iter()
-            .any(|row| &row.id == repo)
-    }) {
+    if !state.branch_overview_loading
+        && !state.branch_overview_repo.as_ref().is_some_and(|repo| {
+            state
+                .bootstrap
+                .repositories
+                .iter()
+                .any(|row| &row.id == repo)
+        })
+    {
         state.branch_overview_repo = state.repository_scope.clone().or_else(|| {
             state
                 .bootstrap
@@ -29,10 +31,14 @@ pub fn show(
                 .first()
                 .map(|repo| repo.id.clone())
         });
+        state.branch_overview.clear();
     }
-    if state.branch_overview.is_empty()
+    if !state.branch_overview_loading
+        && state.branch_overview.is_empty()
         && let Some(repository_id) = state.branch_overview_repo.clone()
+        && state.branch_overview_loaded_for.as_deref() != Some(repository_id.as_str())
     {
+        state.branch_overview_loading = true;
         let service = Arc::clone(service);
         let tx = tx.clone();
         runtime.spawn(async move {
@@ -59,6 +65,107 @@ pub fn show(
             }
         },
     );
+    // Scoped health and missing signals live with repositories rather than
+    // duplicating on the attention queue.
+    components::section_header(
+        ui,
+        tokens,
+        "Health and missing signals",
+        Some("Scoped operational indicators; absence of data is shown explicitly"),
+    );
+    let scoped_health: Vec<_> = state
+        .bootstrap
+        .dashboard
+        .health
+        .iter()
+        .filter(|row| {
+            state
+                .repository_scope
+                .as_ref()
+                .is_none_or(|id| &row.repository_id == id)
+        })
+        .collect();
+    if scoped_health.is_empty() {
+        ui.label(
+            RichText::new("No repository health signals are cached for this scope.")
+                .size(tokens.meta())
+                .color(tokens.text_faint),
+        );
+    }
+    for health in scoped_health {
+        components::panel(tokens).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(&health.name)
+                        .size(tokens.small())
+                        .strong()
+                        .color(tokens.text),
+                );
+                components::badge(
+                    ui,
+                    tokens,
+                    &format!("{} open PRs", health.open_prs),
+                    tokens.accent,
+                );
+                components::badge(
+                    ui,
+                    tokens,
+                    &format!("{} review", health.review_backlog),
+                    tokens.warning,
+                );
+                components::badge(
+                    ui,
+                    tokens,
+                    &format!("{} failing", health.failing_checks),
+                    if health.failing_checks > 0 {
+                        tokens.danger
+                    } else {
+                        tokens.text_muted
+                    },
+                );
+                components::badge(
+                    ui,
+                    tokens,
+                    &format!("{} stale", health.stale_work),
+                    tokens.text_muted,
+                );
+                components::badge(ui, tokens, health.security_state.label(), tokens.text_muted);
+                let synced = state
+                    .bootstrap
+                    .dashboard
+                    .health
+                    .iter()
+                    .find(|row| row.repository_id == health.repository_id)
+                    .and_then(|row| row.last_synced_at)
+                    .map(components::short_time)
+                    .unwrap_or_else(|| "never synced".into());
+                ui.label(
+                    RichText::new(format!("last sync {synced}"))
+                        .size(tokens.micro())
+                        .color(tokens.text_faint),
+                );
+            });
+        });
+        ui.add_space(4.0 * tokens.scale);
+    }
+    if !state.bootstrap.dashboard.missing.is_empty() {
+        components::inset(tokens).show(ui, |ui| {
+            ui.label(
+                RichText::new("Missing or unavailable signals")
+                    .size(tokens.micro())
+                    .strong()
+                    .color(tokens.text_faint),
+            );
+            for missing in &state.bootstrap.dashboard.missing {
+                ui.label(
+                    RichText::new(format!("· {missing}"))
+                        .size(tokens.micro())
+                        .color(tokens.warning),
+                );
+            }
+        });
+        ui.add_space(6.0 * tokens.scale);
+    }
     if state.bootstrap.accounts.is_empty() {
         components::inset(tokens).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -67,7 +174,7 @@ pub fn show(
                     RichText::new(
                         "Repository data below is synthetic. Connect GitHub in Settings to discover live repositories.",
                     )
-                    .size(11.0_f32)
+                    .size(tokens.meta())
                     .color(tokens.text_muted),
                 );
             });
@@ -166,12 +273,18 @@ pub fn show(
                             .clicked()
                         {
                             let service = Arc::clone(service);
+                            let tx = tx.clone();
                             let repo_id = repo.id.clone();
+                            let favorite = !repo.favorite;
                             runtime.spawn(async move {
-                                let _ = service
+                                if service
                                     .store
-                                    .set_repository_favorite(&repo_id, !repo.favorite)
-                                    .await;
+                                    .set_repository_favorite(&repo_id, favorite)
+                                    .await
+                                    .is_ok()
+                                {
+                                    let _ = tx.send(UiEvent::BootstrapRefreshed);
+                                }
                             });
                         }
                         ui.label(
@@ -196,6 +309,15 @@ pub fn show(
                             }
                             if ui.small_button("Scope").clicked() {
                                 state.repository_scope = Some(repo.id.clone());
+                                state.pr_page = 0;
+                                state.pr_rows.clear();
+                                state.list = crate::state::Load::Idle;
+                                state.list_key.clear();
+                                state.issues_list = crate::state::Load::Idle;
+                                state.issues_key.clear();
+                                state.commits.clear();
+                                state.milestones.clear();
+                                state.security_alerts.clear();
                                 state.screen = crate::nav::Screen::PullRequests;
                             }
                         });

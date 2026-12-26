@@ -5,6 +5,7 @@ use crate::components;
 use crate::nav;
 use crate::state::UiEvent;
 use eframe::egui::{self, Align, Layout, RichText};
+use gitpilot_core::{JobRecord, Notification};
 use std::sync::Arc;
 
 impl GitPilotApp {
@@ -262,9 +263,12 @@ impl GitPilotApp {
                 });
             });
             ui.label(
-                RichText::new("Deduplicated in-app alerts. Configure thresholds in Settings.")
-                    .size(11.0)
-                    .color(self.tokens.text_muted),
+                RichText::new(format!(
+                    "Deduplicated in-app alerts. Native delivery: {}. Configure thresholds in Settings.",
+                    self.state.native_notification_status
+                ))
+                .size(self.tokens.meta())
+                .color(self.tokens.text_muted),
             );
             ui.add_space(8.0);
             let notifications = self.state.notifications.clone();
@@ -277,37 +281,52 @@ impl GitPilotApp {
                     None,
                 );
             }
+            let now = chrono::Utc::now();
             egui::ScrollArea::vertical()
-                .max_height(400.0)
+                .id_salt("notifications_modal_scroll")
+                .max_height(400.0 * self.tokens.scale)
                 .show(ui, |ui| {
                     for notification in notifications {
+                        let (show_read, show_snooze) = notification_row_actions(&notification, now);
                         components::panel(&self.tokens).show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 components::severity_badge(ui, &self.tokens, notification.severity);
                                 ui.label(
                                     RichText::new(&notification.title)
-                                        .size(12.5)
+                                        .size(self.tokens.font_small().size)
                                         .strong()
                                         .color(self.tokens.text),
                                 );
+                                if notification.read_at.is_some() {
+                                    components::badge(
+                                        ui,
+                                        &self.tokens,
+                                        "read",
+                                        self.tokens.text_faint,
+                                    );
+                                }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if notification.read_at.is_none()
-                                        && ui.small_button("Read").clicked()
+                                    if show_snooze
+                                        && components::text_button(ui, &self.tokens, "Snooze 4h")
+                                            .clicked()
+                                    {
+                                        snooze = Some(notification.id.clone());
+                                    }
+                                    if show_read
+                                        && components::text_button(ui, &self.tokens, "Read")
+                                            .clicked()
                                     {
                                         mark_read = Some(notification.id.clone());
-                                    }
-                                    if ui.small_button("Snooze 4h").clicked() {
-                                        snooze = Some(notification.id.clone());
                                     }
                                 });
                             });
                             ui.label(
                                 RichText::new(&notification.body)
-                                    .size(11.0)
+                                    .size(self.tokens.meta())
                                     .color(self.tokens.text_muted),
                             );
                         });
-                        ui.add_space(5.0);
+                        ui.add_space(4.0 * self.tokens.scale);
                     }
                 });
         });
@@ -345,7 +364,6 @@ impl GitPilotApp {
     }
 
     fn jobs_modal(&mut self, ctx: &egui::Context) {
-        self.refresh_jobs(ctx);
         let mut close = false;
         let mut retry_job = None;
         let mut cancel_job = None;
@@ -376,7 +394,8 @@ impl GitPilotApp {
                 .show(ui, |ui| {
                     for job in &self.state.jobs {
                         components::panel(&self.tokens).show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            let (show_retry, show_cancel) = job_row_actions(job);
+                            ui.horizontal_wrapped(|ui| {
                                 let color = if job.state == "failed" {
                                     self.tokens.danger
                                 } else if job.state == "completed" {
@@ -387,28 +406,37 @@ impl GitPilotApp {
                                 components::status_dot(ui, color);
                                 ui.label(
                                     RichText::new(&job.kind)
-                                        .size(12.0)
+                                        .size(self.tokens.font_small().size)
                                         .strong()
                                         .color(self.tokens.text),
                                 );
+                                components::badge(ui, &self.tokens, &job.state, color);
                                 ui.label(
                                     RichText::new(format!("attempt {}", job.attempts))
-                                        .size(10.5)
+                                        .size(self.tokens.meta())
                                         .color(self.tokens.text_muted),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if job.state == "failed" && ui.small_button("Retry").clicked() {
-                                        retry_job = Some(job.id.clone());
-                                    }
-                                    if matches!(job.state.as_str(), "queued" | "running")
-                                        && ui.small_button("Cancel").clicked()
+                                    if show_cancel
+                                        && components::text_button(ui, &self.tokens, "Cancel")
+                                            .clicked()
                                     {
                                         cancel_job = Some(job.id.clone());
+                                    }
+                                    if show_retry
+                                        && components::text_button(ui, &self.tokens, "Retry")
+                                            .clicked()
+                                    {
+                                        retry_job = Some(job.id.clone());
                                     }
                                 });
                             });
                             if let Some(error) = &job.error {
-                                ui.label(RichText::new(error).size(10.5).color(self.tokens.danger));
+                                ui.label(
+                                    RichText::new(format!("Failure: {error}"))
+                                        .size(self.tokens.meta())
+                                        .color(self.tokens.danger),
+                                );
                             }
                         });
                         ui.add_space(4.0);
@@ -841,5 +869,94 @@ impl GitPilotApp {
             self.modal = Modal::None;
             self.state.confirmed_delete.clear();
         }
+    }
+}
+
+/// Actions offered for a notification row at `now`: mark read only when unread,
+/// snooze only when not already snoozed in the future.
+pub fn notification_row_actions(
+    notification: &Notification,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (bool, bool) {
+    let show_read = notification.read_at.is_none();
+    let snoozed_active = notification.snoozed_until.is_some_and(|until| until > now);
+    let show_snooze = !snoozed_active;
+    if notification.read_at.is_some() {
+        (false, show_snooze)
+    } else {
+        (show_read, show_snooze)
+    }
+}
+
+/// Only retry failed jobs and only cancel queued/running jobs; completed or
+/// cancelled rows offer neither.
+pub fn job_row_actions(job: &JobRecord) -> (bool, bool) {
+    match job.state.as_str() {
+        "failed" => (true, false),
+        "queued" | "running" => (false, true),
+        _ => (false, false),
+    }
+}
+
+#[cfg(test)]
+mod secondary_ui_tests {
+    use super::*;
+    use chrono::{Duration, Utc};
+
+    fn notification(read: bool, snoozed_until: Option<chrono::DateTime<Utc>>) -> Notification {
+        Notification {
+            id: "n".into(),
+            repository_id: None,
+            kind: "ci_failed".into(),
+            severity: gitpilot_core::Severity::High,
+            title: "Alert".into(),
+            body: "Body".into(),
+            created_at: Utc::now(),
+            read_at: read.then(Utc::now),
+            snoozed_until,
+            dedupe_key: "d".into(),
+            url: None,
+        }
+    }
+
+    fn job(state: &str, error: Option<&str>) -> JobRecord {
+        let now = Utc::now();
+        JobRecord {
+            id: "j".into(),
+            kind: "sync.all".into(),
+            state: state.into(),
+            attempts: 1,
+            created_at: now,
+            updated_at: now,
+            error: error.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn secondary_ui_notification_read_and_snooze_actions_are_supported_only_when_valid() {
+        let now = Utc::now();
+        let unread = notification(false, None);
+        assert_eq!(notification_row_actions(&unread, now), (true, true));
+        let read = notification(true, None);
+        assert_eq!(notification_row_actions(&read, now), (false, true));
+        let snoozed = notification(false, Some(now + Duration::hours(2)));
+        assert_eq!(notification_row_actions(&snoozed, now), (true, false));
+        let expired = notification(false, Some(now - Duration::minutes(1)));
+        assert_eq!(notification_row_actions(&expired, now), (true, true));
+    }
+
+    #[test]
+    fn secondary_ui_retryable_job_failure_only_offers_retry_and_running_job_cancel() {
+        let failed = job("failed", Some("network timeout"));
+        assert_eq!(job_row_actions(&failed), (true, false));
+        assert_eq!(failed.error.as_deref(), Some("network timeout"));
+        let running = job("running", None);
+        assert_eq!(job_row_actions(&running), (false, true));
+        let queued = job("queued", None);
+        assert_eq!(job_row_actions(&queued), (false, true));
+        let completed = job("completed", None);
+        assert_eq!(job_row_actions(&completed), (false, false));
+        let cancelled = job("cancelled", None);
+        assert_eq!(job_row_actions(&cancelled), (false, false));
     }
 }

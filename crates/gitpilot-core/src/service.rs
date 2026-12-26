@@ -126,6 +126,7 @@ pub struct UsageSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrQuery {
     pub repository_id: Option<String>,
+    pub account_id: Option<String>,
     pub search: String,
     pub view: PrView,
     pub viewer: Option<String>,
@@ -137,6 +138,7 @@ impl Default for PrQuery {
     fn default() -> Self {
         Self {
             repository_id: None,
+            account_id: None,
             search: String::new(),
             view: PrView::All,
             viewer: None,
@@ -587,15 +589,55 @@ impl AppService {
     }
 
     pub async fn pull_requests(&self, query: &PrQuery) -> Result<(Vec<PullRequest>, i64)> {
+        let accounts = self.store.accounts().await?;
+        let personal = matches!(query.view, PrView::Mine | PrView::NeedsReview);
+        // Resolve identity per account: a selected repository uses its owning
+        // account's login, never an arbitrary first account. Multi-account
+        // "All" personal views require an explicit account/viewer.
+        let selected_account = if let Some(repo_id) = &query.repository_id {
+            let repo = self.store.repository(repo_id).await?;
+            accounts
+                .iter()
+                .find(|account| account.id == repo.account_id)
+                .cloned()
+        } else if let Some(account_id) = &query.account_id {
+            accounts
+                .iter()
+                .find(|account| &account.id == account_id)
+                .cloned()
+        } else if let Some(viewer) = &query.viewer {
+            accounts
+                .iter()
+                .find(|account| &account.login == viewer)
+                .cloned()
+        } else if accounts.len() == 1 {
+            accounts.first().cloned()
+        } else {
+            None
+        };
+        if personal && selected_account.is_none() {
+            // Never use accounts.first() as a universal identity.
+            return Ok((Vec::new(), 0));
+        }
+        let viewer = selected_account
+            .as_ref()
+            .map(|account| account.login.clone())
+            .or_else(|| query.viewer.clone());
+        let account_scope = if accounts.len() > 1 && personal {
+            selected_account.as_ref().map(|account| account.id.clone())
+        } else {
+            None
+        };
         let filter = PrFilter {
             repository_id: query.repository_id.clone(),
+            account_id: account_scope,
             search: query.search.clone(),
             view: query.view,
             author: matches!(query.view, PrView::Mine)
-                .then(|| query.viewer.clone())
+                .then(|| viewer.clone())
                 .flatten(),
             reviewer: matches!(query.view, PrView::NeedsReview)
-                .then(|| query.viewer.clone())
+                .then(|| viewer.clone())
                 .flatten(),
             limit: query.page_size.clamp(1, 100),
             offset: query.page * query.page_size,
@@ -2937,6 +2979,31 @@ impl AppService {
                 name: name.into(),
                 query: query.into(),
                 filters: Default::default(),
+                created_at: Utc::now(),
+            })
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_issue_view(
+        &self,
+        name: &str,
+        query: &str,
+        open_only: bool,
+        repository_id: Option<&str>,
+    ) -> Result<()> {
+        let mut filters = BTreeMap::new();
+        filters.insert("open_only".into(), open_only.to_string());
+        if let Some(repository_id) = repository_id {
+            filters.insert("repository_id".into(), repository_id.into());
+        }
+        self.store
+            .save_view(&SavedView {
+                id: Uuid::new_v4().to_string(),
+                screen: "issues".into(),
+                name: name.into(),
+                query: query.into(),
+                filters,
                 created_at: Utc::now(),
             })
             .await

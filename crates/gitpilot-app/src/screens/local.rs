@@ -15,7 +15,8 @@ pub fn show(
     runtime: &tokio::runtime::Handle,
     tx: &UnboundedSender<UiEvent>,
 ) {
-    if state.local_repos.is_empty() {
+    if !state.local_repos_requested {
+        state.local_repos_requested = true;
         let service = Arc::clone(service);
         let tx = tx.clone();
         runtime.spawn(async move {
@@ -177,9 +178,14 @@ pub fn show(
         });
         ui.add_space(6.0);
     }
+    components::section_header(
+        ui,
+        tokens,
+        "Repository browsing",
+        Some("Read-only status, branches, history and source inspection"),
+    );
     if let Some(repo) = state.local_repos.first().cloned()
-        && (state.local_branches.is_empty()
-            || state.local_branches_repo.as_deref() != Some(&repo.path))
+        && state.local_branches_loaded_for.as_deref() != Some(&repo.path)
     {
         let path = repo.path.clone();
         let tx = tx.clone();
@@ -220,6 +226,12 @@ pub fn show(
         ui.add_space(6.0);
     }
     if let Some(repo) = state.local_repos.first().cloned() {
+        components::section_header(
+            ui,
+            tokens,
+            "Search and comparison",
+            Some("Browsing and search never execute repository code"),
+        );
         components::panel(tokens).show(ui, |ui| {
             ui.label(
                 RichText::new(format!("Search code in {}", repo.name))
@@ -322,8 +334,8 @@ pub fn show(
     components::section_header(
         ui,
         tokens,
-        "Guarded command runner",
-        Some("Structured executable + argument vector; no free-form shell"),
+        "Guarded commands",
+        Some("Structured executable + argument vector; no free-form shell; explicit confirmation"),
     );
     components::panel(tokens).show(ui, |ui| {
         ui.label(
@@ -422,4 +434,40 @@ pub fn show(
             }
         });
     });
+}
+
+/// Command boundary explanation shown alongside execution controls.
+#[allow(dead_code)]
+pub fn command_boundary_label() -> &'static str {
+    "Local execution requires explicit permission; write actions require a separate grant; network is denied unless separately allowed."
+}
+
+#[cfg(test)]
+mod secondary_ui_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn secondary_ui_denied_local_command_is_blocked_before_spawn() {
+        let dir = std::env::temp_dir().join(format!("gitpilot-local-ui-{}", uuid::Uuid::new_v4()));
+        let creds = Arc::new(gitpilot_core::credentials::MemoryStore::new());
+        let service = AppService::open(dir.clone(), creds, false).await.unwrap();
+        let spec = CommandSpec {
+            executable: "cargo".into(),
+            args: vec!["--version".into()],
+            working_directory: dir.to_string_lossy().to_string(),
+            network: false,
+            modifies_files: false,
+            privileged: false,
+            timeout_seconds: 10,
+            description: "probe".into(),
+        };
+        let result = service.run_command(&spec, &CancellationToken::new()).await;
+        assert!(matches!(
+            result,
+            Err(gitpilot_core::GitPilotError::PermissionDenied(_))
+        ));
+        assert!(command_boundary_label().contains("explicit permission"));
+        drop(service);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -25,10 +25,8 @@ pub fn show(
             ui.checkbox(&mut state.ai_stream_enabled, "Stream provider output");
         },
     );
-    if state
-        .embedding_status
-        .starts_with("Embedding index not checked")
-    {
+    if !state.embedding_requested {
+        state.embedding_requested = true;
         let service = Arc::clone(service);
         let tx = tx.clone();
         runtime.spawn(async move {
@@ -44,8 +42,8 @@ pub fn show(
     components::panel(tokens).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Knowledge retrieval")
-                    .size(12.0)
+                RichText::new("Local retrieval")
+                    .size(tokens.small())
                     .strong()
                     .color(tokens.text),
             );
@@ -197,7 +195,10 @@ pub fn show(
                 let service = Arc::clone(service);
                 let tx = tx.clone();
                 let cancel = CancellationToken::new();
+                state.ai_cancel = Some(cancel.clone());
+                state.ai_stream_active = true;
                 state.ai_stream_text.clear();
+                let _ = tx.send(UiEvent::AiStreamStart);
                 runtime.spawn(async move {
                     let stream_enabled = use_ai && stream_enabled;
                     if stream_enabled {
@@ -256,12 +257,21 @@ pub fn show(
                             }
                         }
                     }
+                    let _ = tx.send(UiEvent::AiStreamFinished);
                 });
             }
-            if ui.button("Clear").clicked() {
+            if state.ai_stream_active
+                && components::button(ui, tokens, "Cancel")
+                    .on_hover_text("Cancel the in-flight local/Provider request")
+                    .clicked()
+            {
+                cancel_ai_request(state);
+            }
+            if components::button(ui, tokens, "Clear").clicked() {
                 state.ai_question.clear();
                 state.ai_answer = None;
                 state.explanation = None;
+                state.ai_stream_text.clear();
             }
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                 components::badge(
@@ -317,8 +327,30 @@ pub fn show(
             }
             components::divider(ui, tokens);
             ui.label(
+                RichText::new("COST & PROVENANCE")
+                    .size(tokens.micro())
+                    .strong()
+                    .color(tokens.text_faint),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "{} input tokens · {} output tokens · estimated ${:.4} · provider {}",
+                    answer.input_tokens,
+                    answer.output_tokens,
+                    answer.estimated_cost_usd,
+                    if state.ai_use_provider {
+                        "synthesis requested (requires external-AI permission)"
+                    } else {
+                        "local retrieval only"
+                    }
+                ))
+                .size(tokens.micro())
+                .color(tokens.text_muted),
+            );
+            components::divider(ui, tokens);
+            ui.label(
                 RichText::new("EVIDENCE")
-                    .size(9.0)
+                    .size(tokens.micro())
                     .strong()
                     .color(tokens.text_faint),
             );
@@ -372,5 +404,57 @@ pub fn show(
                 None,
             );
         });
+    }
+}
+
+/// Cancel the active workspace request. Cancellation is distinct from an empty
+/// answer and never triggers provider synthesis or publishing.
+pub fn cancel_ai_request(state: &mut UiState) -> bool {
+    let cancelled = if let Some(token) = state.ai_cancel.take() {
+        token.cancel();
+        true
+    } else {
+        false
+    };
+    let was_active = state.ai_stream_active;
+    state.ai_stream_active = false;
+    cancelled || was_active
+}
+
+#[cfg(test)]
+mod secondary_ui_tests {
+    use super::*;
+    use crate::state::UiState;
+
+    #[test]
+    fn secondary_ui_cancelled_streaming_is_distinct_from_empty_answer() {
+        let mut state = UiState::from_bootstrap(gitpilot_core::Bootstrap {
+            settings: Default::default(),
+            permissions: Default::default(),
+            accounts: vec![],
+            repositories: vec![],
+            dashboard: Default::default(),
+            notifications: vec![],
+            providers: vec![],
+            review_policy: Default::default(),
+            stats: Default::default(),
+            jobs: vec![],
+            data_dir: String::new(),
+            credential_store_available: false,
+            demo_seeded: true,
+            usage: Default::default(),
+            routing: vec![],
+            github_projects: vec![],
+        });
+        let token = tokio_util::sync::CancellationToken::new();
+        state.ai_cancel = Some(token.clone());
+        state.ai_stream_active = true;
+        assert!(cancel_ai_request(&mut state));
+        assert!(token.is_cancelled());
+        assert!(!state.ai_stream_active);
+        assert!(state.ai_cancel.is_none());
+        assert!(state.explanation.is_none());
+        // Repeated cancel is a no-op, distinct from having produced an answer.
+        assert!(!cancel_ai_request(&mut state));
     }
 }

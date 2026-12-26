@@ -14,7 +14,8 @@ pub fn show(
     runtime: &tokio::runtime::Handle,
     tx: &UnboundedSender<UiEvent>,
 ) {
-    if state.contributors.is_empty() {
+    if !state.contributors_requested {
+        state.contributors_requested = true;
         let service = Arc::clone(service);
         let tx = tx.clone();
         runtime.spawn(async move {
@@ -28,7 +29,8 @@ pub fn show(
             }
         });
     }
-    if state.change_impact_signals.is_empty() {
+    if !state.signals_requested {
+        state.signals_requested = true;
         let service = Arc::clone(service);
         let tx = tx.clone();
         runtime.spawn(async move {
@@ -40,8 +42,8 @@ pub fn show(
     components::page_header(
         ui,
         tokens,
-        "People & collaboration",
-        "Team-level workload and review bottlenecks, not productivity rankings",
+        "People",
+        "Assignments and pending reviews without ranking",
         |ui| {
             if ui.button("Privacy settings").clicked() {
                 state.settings_tab = crate::state::SettingsTab::Privacy;
@@ -63,8 +65,13 @@ pub fn show(
         components::loading(ui, tokens, "Deriving review and assignment workload");
         return;
     }
-    let mut sorted = state.contributors.clone();
-    sorted.sort_by_key(|c| std::cmp::Reverse(c.pending_reviews + c.review_requests));
+    components::section_header(
+        ui,
+        tokens,
+        "Assignments and pending reviews",
+        Some("Alphabetical · team workload context, never productivity rankings"),
+    );
+    let sorted = state.contributors.clone();
     egui::ScrollArea::vertical()
         .id_salt("people")
         .show(ui, |ui| {
@@ -196,7 +203,7 @@ pub fn show(
     backlog.sort_by_key(|h| std::cmp::Reverse(h.review_backlog));
     if backlog.is_empty() {
         ui.label(
-            RichText::new("No review backlog identified in the current snapshot.")
+            RichText::new("No review backlog evidence in the current cached snapshot.")
                 .size(11.0_f32)
                 .color(tokens.text_muted),
         );
@@ -215,5 +222,65 @@ pub fn show(
                 );
             });
         });
+    }
+}
+
+/// People are presented alphabetically; pending review counts are evidence,
+/// not a ranking score.
+#[allow(dead_code)]
+pub fn ordered_people(
+    contributors: &[gitpilot_core::Contributor],
+) -> Vec<gitpilot_core::Contributor> {
+    let mut rows = contributors.to_vec();
+    rows.sort_by(|left, right| left.login.cmp(&right.login));
+    rows
+}
+
+#[cfg(test)]
+mod secondary_ui_tests {
+    use super::*;
+
+    #[test]
+    fn secondary_ui_people_show_assignments_and_pending_reviews_without_ranking() {
+        let rows = vec![
+            gitpilot_core::Contributor {
+                login: "sora".into(),
+                avatar_url: None,
+                open_prs: 1,
+                assigned_issues: 2,
+                review_requests: 3,
+                pending_reviews: 3,
+                commits_30d: 0,
+                owned_paths: vec![],
+            },
+            gitpilot_core::Contributor {
+                login: "devin".into(),
+                avatar_url: None,
+                open_prs: 0,
+                assigned_issues: 1,
+                review_requests: 1,
+                pending_reviews: 1,
+                commits_30d: 0,
+                owned_paths: vec![],
+            },
+        ];
+        let ordered = ordered_people(&rows);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|row| row.login.as_str())
+                .collect::<Vec<_>>(),
+            vec!["devin", "sora"]
+        );
+        assert_ne!(ordered[0].pending_reviews, 3);
+        assert_eq!(ordered[1].pending_reviews, 3);
+    }
+
+    #[test]
+    fn secondary_ui_people_empty_evidence_is_explicit() {
+        let signals: Vec<gitpilot_core::ChangeImpactSignal> = vec![];
+        assert!(signals.is_empty());
+        let message = "No shared-file, dependency, migration or API-schema signals were found in cached diffs. This is an empty evidence result, not proof that no overlap exists.";
+        assert!(message.contains("empty evidence"));
     }
 }

@@ -602,125 +602,26 @@ impl Store {
     }
 
     pub async fn pull_requests(&self, filter: &PrFilter) -> Result<Vec<PullRequest>> {
-        let mut sql = String::from("SELECT * FROM pull_requests WHERE 1=1");
-        if filter.view == PrView::RecentlyMerged {
-            sql.push_str(" AND merged = 1");
-        } else {
-            sql.push_str(" AND state = 'open'");
-        }
-        if filter.repository_id.is_some() {
-            sql.push_str(" AND repository_id = ?");
-        }
-        match filter.view {
-            PrView::Blocked => {
-                sql.push_str(" AND (mergeable = 'conflicting' OR check_state = 'failure')")
-            }
-            PrView::CiFailing => sql.push_str(" AND check_state = 'failure'"),
-            PrView::Ready => sql.push_str(
-                " AND review_state = 'approved' AND check_state = 'success'
-                  AND mergeable = 'mergeable' AND draft = 0",
-            ),
-            PrView::NeedsReview => {
-                sql.push_str(" AND review_state IN ('none','pending') AND draft = 0")
-            }
-            PrView::Stale => sql.push_str(" AND updated_at < ?"),
-            PrView::HighRisk => sql.push_str(" AND risk_score >= 60"),
-            PrView::Mine => sql.push_str(" AND author = ?"),
-            _ => {}
-        }
-        if filter.view == PrView::NeedsReview && filter.reviewer.is_some() {
-            sql.push_str(
-                " AND EXISTS (SELECT 1 FROM json_each(pull_requests.requested_reviewers)
-                              WHERE value = ?)",
-            );
-        }
-        if !filter.search.trim().is_empty() {
-            sql.push_str(" AND (title LIKE ? OR body LIKE ? OR author LIKE ?)");
-        }
-        sql.push_str(" ORDER BY updated_at DESC LIMIT ? OFFSET ?");
-        let pattern = format!("%{}%", filter.search.trim());
+        let (sql, mut bindings) = build_pr_filter_sql(filter, true);
         let mut q = sqlx::query(&sql);
-        if filter.view == PrView::Stale {
-            q = q.bind((Utc::now() - Duration::days(crate::intelligence::STALE_DAYS)).to_rfc3339());
+        for binding in bindings.drain(..) {
+            q = match binding {
+                FilterBind::Text(value) => q.bind(value),
+                FilterBind::Int(value) => q.bind(value),
+            };
         }
-        if filter.view == PrView::Mine {
-            q = q.bind(filter.author.clone().unwrap_or_default());
-        }
-        if filter.view == PrView::NeedsReview
-            && let Some(reviewer) = &filter.reviewer
-        {
-            q = q.bind(reviewer);
-        }
-        if let Some(repo) = &filter.repository_id {
-            q = q.bind(repo);
-        }
-        if !filter.search.trim().is_empty() {
-            q = q.bind(&pattern).bind(&pattern).bind(&pattern);
-        }
-        let rows = q
-            .bind(filter.limit.clamp(1, 500) as i64)
-            .bind(filter.offset as i64)
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = q.fetch_all(&self.pool).await?;
         Ok(rows.into_iter().map(pr_from_row).collect())
     }
 
     pub async fn count_pull_requests(&self, filter: &PrFilter) -> Result<i64> {
-        let mut sql = String::from("SELECT COUNT(*) FROM pull_requests WHERE 1=1");
-        if filter.view == PrView::RecentlyMerged {
-            sql.push_str(" AND merged = 1");
-        } else {
-            sql.push_str(" AND state = 'open'");
-        }
-        if filter.repository_id.is_some() {
-            sql.push_str(" AND repository_id = ?");
-        }
-        match filter.view {
-            PrView::Blocked => {
-                sql.push_str(" AND (mergeable = 'conflicting' OR check_state = 'failure')")
-            }
-            PrView::CiFailing => sql.push_str(" AND check_state = 'failure'"),
-            PrView::Ready => sql.push_str(
-                " AND review_state = 'approved' AND check_state = 'success'
-                  AND mergeable = 'mergeable' AND draft = 0",
-            ),
-            PrView::NeedsReview => {
-                sql.push_str(" AND review_state IN ('none','pending') AND draft = 0")
-            }
-            PrView::Stale => {
-                sql.push_str(" AND updated_at < ?");
-            }
-            PrView::HighRisk => sql.push_str(" AND risk_score >= 60"),
-            PrView::Mine => sql.push_str(" AND author = ?"),
-            _ => {}
-        }
-        if filter.view == PrView::NeedsReview && filter.reviewer.is_some() {
-            sql.push_str(
-                " AND EXISTS (SELECT 1 FROM json_each(pull_requests.requested_reviewers)
-                              WHERE value = ?)",
-            );
-        }
-        if !filter.search.trim().is_empty() {
-            sql.push_str(" AND (title LIKE ? OR body LIKE ? OR author LIKE ?)");
-        }
-        let pattern = format!("%{}%", filter.search.trim());
+        let (sql, mut bindings) = build_pr_filter_sql(filter, false);
         let mut q = sqlx::query_scalar::<_, i64>(&sql);
-        if filter.view == PrView::Stale {
-            q = q.bind((Utc::now() - Duration::days(crate::intelligence::STALE_DAYS)).to_rfc3339());
-        }
-        if filter.view == PrView::Mine {
-            q = q.bind(filter.author.clone().unwrap_or_default());
-        }
-        if filter.view == PrView::NeedsReview
-            && let Some(reviewer) = &filter.reviewer
-        {
-            q = q.bind(reviewer);
-        }
-        if let Some(repo) = &filter.repository_id {
-            q = q.bind(repo);
-        }
-        if !filter.search.trim().is_empty() {
-            q = q.bind(&pattern).bind(&pattern).bind(&pattern);
+        for binding in bindings.drain(..) {
+            q = match binding {
+                FilterBind::Text(value) => q.bind(value),
+                FilterBind::Int(value) => q.bind(value),
+            };
         }
         Ok(q.fetch_one(&self.pool).await?)
     }
@@ -2987,7 +2888,85 @@ pub(crate) fn observation_from_row(row: sqlx::sqlite::SqliteRow) -> PrObservatio
 /// Derive current observation availability from records for the current head.
 /// Demo fixtures are explicit known data. Live data is only known when the
 /// latest attempt for that exact head succeeded.
-pub fn observation_from_records(
+enum FilterBind {
+    Text(String),
+    Int(i64),
+}
+
+/// Build the shared pull-request list/count predicate. Bind order is fixed:
+/// repository, optional account scope, stale cutoff, author or reviewer input,
+/// then search patterns, then page parameters for rows only. Both queries use
+/// this exact function so counts and rows cannot drift.
+fn build_pr_filter_sql(filter: &PrFilter, include_page: bool) -> (String, Vec<FilterBind>) {
+    let mut sql = if include_page {
+        String::from("SELECT * FROM pull_requests WHERE 1=1")
+    } else {
+        String::from("SELECT COUNT(*) FROM pull_requests WHERE 1=1")
+    };
+    let mut bindings = Vec::new();
+    if filter.view == PrView::RecentlyMerged {
+        sql.push_str(" AND merged = 1");
+    } else {
+        sql.push_str(" AND state = 'open'");
+    }
+    if let Some(repo) = &filter.repository_id {
+        sql.push_str(" AND repository_id = ?");
+        bindings.push(FilterBind::Text(repo.clone()));
+    }
+    match filter.view {
+        PrView::Blocked => {
+            sql.push_str(" AND (mergeable = 'conflicting' OR check_state = 'failure')")
+        }
+        PrView::CiFailing => sql.push_str(" AND check_state = 'failure'"),
+        PrView::Ready => sql.push_str(
+            " AND review_state = 'approved' AND check_state = 'success'
+              AND mergeable = 'mergeable' AND draft = 0",
+        ),
+        PrView::NeedsReview => {
+            sql.push_str(" AND review_state IN ('none','pending') AND draft = 0")
+        }
+        PrView::Stale => {
+            sql.push_str(" AND updated_at < ?");
+            bindings.push(FilterBind::Text(
+                (Utc::now() - Duration::days(crate::intelligence::STALE_DAYS)).to_rfc3339(),
+            ));
+        }
+        PrView::HighRisk => sql.push_str(" AND risk_score >= 60"),
+        PrView::Mine => {
+            sql.push_str(" AND author = ?");
+            bindings.push(FilterBind::Text(filter.author.clone().unwrap_or_default()));
+        }
+        _ => {}
+    }
+    if filter.view == PrView::NeedsReview && filter.reviewer.is_some() {
+        sql.push_str(
+            " AND EXISTS (SELECT 1 FROM json_each(pull_requests.requested_reviewers)
+                          WHERE value = ?)",
+        );
+        bindings.push(FilterBind::Text(
+            filter.reviewer.clone().unwrap_or_default(),
+        ));
+    }
+    if let Some(account_id) = &filter.account_id {
+        sql.push_str(" AND repository_id IN (SELECT id FROM repositories WHERE account_id = ?)");
+        bindings.push(FilterBind::Text(account_id.clone()));
+    }
+    if !filter.search.trim().is_empty() {
+        sql.push_str(" AND (title LIKE ? OR body LIKE ? OR author LIKE ?)");
+        let pattern = format!("%{}%", filter.search.trim());
+        bindings.push(FilterBind::Text(pattern.clone()));
+        bindings.push(FilterBind::Text(pattern.clone()));
+        bindings.push(FilterBind::Text(pattern));
+    }
+    if include_page {
+        sql.push_str(" ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?");
+        bindings.push(FilterBind::Int(filter.limit.clamp(1, 500) as i64));
+        bindings.push(FilterBind::Int(filter.offset as i64));
+    }
+    (sql, bindings)
+}
+
+pub(crate) fn observation_from_records(
     head_sha: &str,
     origin: &DataOrigin,
     records: &[PrObservation],

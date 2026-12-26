@@ -1,10 +1,15 @@
 mod app;
 mod app_modals;
 mod components;
+mod icons;
+mod layout;
 mod nav;
+mod navigation;
 mod screens;
 mod state;
 mod theme;
+#[cfg(test)]
+mod ui_regression;
 
 use app::GitPilotApp;
 use directories::ProjectDirs;

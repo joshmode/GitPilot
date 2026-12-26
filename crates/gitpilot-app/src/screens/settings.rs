@@ -1,8 +1,12 @@
+//! Settings with a scrollable category list and one form pane. Each form edits
+//! a local draft with explicit Save and Discard; permission impact is shown
+//! before saving and optional provider/review/sandbox controls stay separate.
+
 use crate::components;
 use crate::state::{SettingsTab, UiEvent, UiState};
 use crate::theme::Tokens;
 use eframe::egui::{self, Align, Layout, RichText};
-use gitpilot_core::{AppService, ThemeMode};
+use gitpilot_core::{AppService, PermissionPolicy, ThemeMode};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -18,15 +22,17 @@ pub fn show(
         ui,
         tokens,
         "Settings",
-        "Active policies, providers, privacy and data controls",
-        |ui| {
-            ui.label(
-                RichText::new("Changes are applied immediately where safe")
-                    .size(10.0)
-                    .color(tokens.text_faint),
-            );
-        },
+        "Categorized preferences with explicit drafts, save and discard",
+        |_ui| {},
     );
+    if state.settings_draft_tab != Some(state.settings_tab)
+        || state.settings_draft.is_none()
+        || state.permission_draft.is_none()
+    {
+        state.settings_draft_tab = Some(state.settings_tab);
+        state.settings_draft = Some(state.bootstrap.settings.clone());
+        state.permission_draft = Some(state.bootstrap.permissions.clone());
+    }
     let tabs = [
         (SettingsTab::Appearance, "Appearance"),
         (SettingsTab::GitHub, "GitHub"),
@@ -38,97 +44,364 @@ pub fn show(
         (SettingsTab::Sandbox, "Sandbox"),
         (SettingsTab::Data, "Data"),
     ];
-    ui.horizontal_wrapped(|ui| {
-        for (tab, label) in tabs {
-            if ui
-                .selectable_label(state.settings_tab == tab, label)
-                .clicked()
-            {
-                state.settings_tab = tab;
-            }
-        }
+    ui.horizontal_top(|ui| {
+        let list_width = (190.0 * tokens.scale).min(ui.available_width() * 0.28);
+        ui.allocate_ui_with_layout(
+            egui::vec2(list_width, ui.available_height()),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_categories")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (tab, label) in tabs {
+                            let selected = state.settings_tab == tab;
+                            let response = ui.add(
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .size(tokens.font_small().size)
+                                        .color(if selected {
+                                            tokens.text
+                                        } else {
+                                            tokens.text_muted
+                                        }),
+                                )
+                                .fill(if selected {
+                                    tokens.selection
+                                } else {
+                                    tokens.sidebar
+                                })
+                                .stroke(if selected {
+                                    egui::Stroke::new(1.5_f32, tokens.accent)
+                                } else {
+                                    egui::Stroke::new(1.0_f32, tokens.border)
+                                })
+                                .min_size(egui::vec2(ui.available_width(), tokens.hit_height())),
+                            );
+                            if response.clicked() {
+                                state.settings_tab = tab;
+                                state.settings_draft = Some(state.bootstrap.settings.clone());
+                                state.permission_draft = Some(state.bootstrap.permissions.clone());
+                                state.settings_draft_tab = Some(tab);
+                            }
+                        }
+                        components::divider(ui, tokens);
+                        ui.label(
+                            RichText::new("Shortcuts")
+                                .size(tokens.micro())
+                                .color(tokens.text_faint),
+                        );
+                        if components::button(ui, tokens, "Setup").clicked() {
+                            state.screen = crate::nav::Screen::Onboarding;
+                        }
+                        if components::button(ui, tokens, "Application health").clicked() {
+                            state.screen = crate::nav::Screen::Health;
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Optional providers, review policy, sandbox and alerts are configured here, not in Setup.",
+                            )
+                            .size(tokens.micro())
+                            .color(tokens.text_faint),
+                        );
+                    });
+            },
+        );
+        ui.add_space(12.0 * tokens.scale);
+        ui.separator();
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), ui.available_height()),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_form_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let title = tabs
+                            .iter()
+                            .find(|(tab, _)| *tab == state.settings_tab)
+                            .map(|(_, label)| *label)
+                            .unwrap_or("Settings");
+                        ui.label(
+                            RichText::new(title)
+                                .size(tokens.detail())
+                                .strong()
+                                .color(tokens.text),
+                        );
+                        ui.add_space(4.0 * tokens.scale);
+                        let settings_dirty = state
+                            .settings_draft
+                            .as_ref()
+                            .is_some_and(|draft| draft != &state.bootstrap.settings);
+                        let permissions_dirty = state
+                            .permission_draft
+                            .as_ref()
+                            .is_some_and(|draft| draft != &state.bootstrap.permissions);
+                        match state.settings_tab {
+                            SettingsTab::Appearance => appearance(ui, state, tokens),
+                            SettingsTab::GitHub => github(ui, state, tokens),
+                            SettingsTab::Providers => providers(ui, state, tokens),
+                            SettingsTab::Routing => routing(ui, state, tokens, service, runtime, tx),
+                            SettingsTab::Review => review(ui, state, tokens, service, runtime, tx),
+                            SettingsTab::Privacy => privacy(ui, state, tokens, service, runtime, tx),
+                            SettingsTab::Notifications => notifications(
+                                ui, state, tokens, service, runtime, tx,
+                            ),
+                            SettingsTab::Sandbox => sandbox(ui, state, tokens),
+                            SettingsTab::Data => data(ui, state, tokens, service, runtime, tx),
+                        }
+                        if matches!(
+                            state.settings_tab,
+                            SettingsTab::Appearance
+                                | SettingsTab::Notifications
+                                | SettingsTab::Sandbox
+                                | SettingsTab::Data
+                                | SettingsTab::Privacy
+                        ) {
+                            components::divider(ui, tokens);
+                            if state.settings_tab == SettingsTab::Privacy {
+                                permission_impact(ui, state, tokens);
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                let dirty = settings_dirty || permissions_dirty;
+                                ui.add_enabled_ui(dirty, |ui| {
+                                    if components::primary_button(ui, tokens, "Save").clicked() {
+                                        save_drafts(state, service, runtime, tx);
+                                    }
+                                });
+                                ui.add_enabled_ui(dirty, |ui| {
+                                    if components::button(ui, tokens, "Discard").clicked() {
+                                        state.settings_draft =
+                                            Some(state.bootstrap.settings.clone());
+                                        state.permission_draft =
+                                            Some(state.bootstrap.permissions.clone());
+                                    }
+                                });
+                                if dirty {
+                                    components::badge(ui, tokens, "Unsaved changes", tokens.warning);
+                                } else {
+                                    ui.label(
+                                        RichText::new("No unsaved changes")
+                                            .size(tokens.micro())
+                                            .color(tokens.text_faint),
+                                    );
+                                }
+                            });
+                        } else if state.settings_tab == SettingsTab::Review {
+                            ui.horizontal(|ui| {
+                                if components::button(ui, tokens, "Discard review changes").clicked() {
+                                    state.review_policy_draft =
+                                        state.bootstrap.review_policy.clone();
+                                }
+                            });
+                        } else if state.settings_tab == SettingsTab::Routing {
+                            ui.horizontal(|ui| {
+                                if components::button(ui, tokens, "Discard routing drafts").clicked() {
+                                    state.routing_drafts = state.bootstrap.routing.clone();
+                                    state.saved_pr_views.clear();
+                                }
+                            });
+                        }
+                    });
+            },
+        );
     });
-    components::divider(ui, tokens);
-    match state.settings_tab {
-        SettingsTab::Appearance => appearance(ui, state, tokens, service, runtime, tx),
-        SettingsTab::GitHub => github(ui, state, tokens),
-        SettingsTab::Providers => providers(ui, state, tokens),
-        SettingsTab::Routing => routing(ui, state, tokens, service, runtime, tx),
-        SettingsTab::Review => review(ui, state, tokens, service, runtime, tx),
-        SettingsTab::Privacy => privacy(ui, state, tokens, service, runtime, tx),
-        SettingsTab::Notifications => notifications(ui, state, tokens, service, runtime, tx),
-        SettingsTab::Sandbox => sandbox(ui, state, tokens, service, runtime, tx),
-        SettingsTab::Data => data(ui, state, tokens, service, runtime, tx),
-    }
 }
 
-fn appearance(
-    ui: &mut egui::Ui,
+fn save_drafts(
     state: &mut UiState,
-    tokens: &Tokens,
     service: &Arc<AppService>,
     runtime: &tokio::runtime::Handle,
     tx: &UnboundedSender<UiEvent>,
 ) {
+    let settings = state
+        .settings_draft
+        .clone()
+        .unwrap_or_else(|| state.bootstrap.settings.clone());
+    let permissions = state
+        .permission_draft
+        .clone()
+        .unwrap_or_else(|| state.bootstrap.permissions.clone());
+    let settings_changed = settings != state.bootstrap.settings;
+    let permissions_changed = permissions != state.bootstrap.permissions;
+    state.bootstrap.settings = settings.clone();
+    state.bootstrap.permissions = permissions.clone();
+    let service = Arc::clone(service);
+    let tx = tx.clone();
+    let allowed_executables = settings.allowed_executables.clone();
+    let sandbox_backend = settings.sandbox_backend.clone();
+    runtime.spawn(async move {
+        if settings_changed && let Err(error) = service.save_settings(&settings).await {
+            let _ = tx.send(UiEvent::Error(format!(
+                "Settings save failed: {}",
+                error.user_message()
+            )));
+            return;
+        }
+        if permissions_changed && let Err(error) = service.save_permissions(&permissions).await {
+            let _ = tx.send(UiEvent::Error(format!(
+                "Permission save failed: {}",
+                error.user_message()
+            )));
+            return;
+        }
+        let _ = (allowed_executables, sandbox_backend);
+        let _ = tx.send(UiEvent::Toast("Settings saved.".into()));
+        let _ = tx.send(UiEvent::BootstrapRefreshed);
+    });
+}
+
+fn permission_impact(ui: &mut egui::Ui, state: &UiState, tokens: &Tokens) {
+    let Some(draft) = &state.permission_draft else {
+        return;
+    };
+    let current = &state.bootstrap.permissions;
+    let checks: [(&str, bool, bool); 10] = [
+        ("Read GitHub data", draft.read_github, current.read_github),
+        (
+            "Index repository content locally",
+            draft.index_repository,
+            current.index_repository,
+        ),
+        (
+            "Send selected context to external AI providers",
+            draft.external_ai,
+            current.external_ai,
+        ),
+        (
+            "Execute allow-listed local tools",
+            draft.local_execution,
+            current.local_execution,
+        ),
+        (
+            "Modify local files",
+            draft.modify_local_files,
+            current.modify_local_files,
+        ),
+        (
+            "Modify GitHub resources",
+            draft.modify_github,
+            current.modify_github,
+        ),
+        (
+            "Publish review comments",
+            draft.publish_reviews,
+            current.publish_reviews,
+        ),
+        (
+            "Approve or merge pull requests",
+            draft.approve_or_merge,
+            current.approve_or_merge,
+        ),
+        (
+            "Run scheduled automations",
+            draft.scheduled_automations,
+            current.scheduled_automations,
+        ),
+        (
+            "Strict local-only mode (overrides external AI)",
+            draft.local_only,
+            current.local_only,
+        ),
+    ];
+    let granted: Vec<&str> = checks
+        .iter()
+        .filter(|(_, now, before)| *now && !*before)
+        .map(|(label, _, _)| *label)
+        .collect();
+    let revoked: Vec<&str> = checks
+        .iter()
+        .filter(|(_, now, before)| !*now && *before)
+        .map(|(label, _, _)| *label)
+        .collect();
+    let mut messages = Vec::new();
+    if !granted.is_empty() {
+        messages.push(format!("Saving will grant: {}", granted.join("; ")));
+    }
+    if !revoked.is_empty() {
+        messages.push(format!("Saving will revoke: {}", revoked.join("; ")));
+    }
+    if messages.is_empty() {
+        return;
+    }
+    components::inset(tokens).show(ui, |ui| {
+        ui.label(
+            RichText::new("Permission impact before saving")
+                .size(tokens.micro())
+                .strong()
+                .color(tokens.warning),
+        );
+        for message in messages {
+            ui.label(
+                RichText::new(message)
+                    .size(tokens.micro())
+                    .color(tokens.warning),
+            );
+        }
+        ui.label(
+            RichText::new(
+                "Permissions are enforced at the service boundary. Writes, publication and execution stay denied unless explicitly granted.",
+            )
+            .size(tokens.micro())
+            .color(tokens.text_muted),
+        );
+    });
+    ui.add_space(4.0 * tokens.scale);
+}
+
+fn appearance(ui: &mut egui::Ui, state: &mut UiState, tokens: &Tokens) {
+    let Some(draft) = state.settings_draft.as_mut() else {
+        return;
+    };
     components::panel(tokens).show(ui, |ui| {
         ui.label(
             RichText::new("Theme")
-                .size(13.0)
+                .size(tokens.small())
                 .strong()
                 .color(tokens.text),
         );
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut state.bootstrap.settings.theme, ThemeMode::Dark, "Dark");
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut draft.theme, ThemeMode::Dark, "Dark");
+            ui.selectable_value(&mut draft.theme, ThemeMode::Light, "Light");
             ui.selectable_value(
-                &mut state.bootstrap.settings.theme,
-                ThemeMode::Light,
-                "Light",
-            );
-            ui.selectable_value(
-                &mut state.bootstrap.settings.theme,
+                &mut draft.theme,
                 ThemeMode::System,
-                "System (dark fallback)",
+                "System (explicit dark fallback)",
             );
         });
-        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "System follows the OS when available; this build falls back to dark explicitly.",
+            )
+            .size(tokens.micro())
+            .color(tokens.text_faint),
+        );
+        ui.add_space(6.0 * tokens.scale);
         ui.label(
             RichText::new("Density")
-                .size(11.0_f32)
+                .size(tokens.micro())
                 .color(tokens.text_faint),
         );
         ui.horizontal(|ui| {
-            ui.selectable_value(
-                &mut state.bootstrap.settings.density,
-                "comfortable".into(),
-                "Comfortable",
-            );
-            ui.selectable_value(
-                &mut state.bootstrap.settings.density,
-                "compact".into(),
-                "Compact",
-            );
+            ui.selectable_value(&mut draft.density, "comfortable".into(), "Comfortable");
+            ui.selectable_value(&mut draft.density, "compact".into(), "Compact");
         });
         ui.label(
             RichText::new("Font scale")
-                .size(11.0_f32)
+                .size(tokens.micro())
                 .color(tokens.text_faint),
         );
-        ui.add(
-            egui::Slider::new(&mut state.bootstrap.settings.font_scale, 0.8..=1.4).step_by(0.05),
-        );
-        if ui.button("Save appearance").clicked() {
-            save_settings(state, service, runtime, tx);
-        }
+        ui.add(egui::Slider::new(&mut draft.font_scale, 0.8..=1.4).step_by(0.05));
     });
     components::panel(tokens).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Keyboard reference")
-                    .size(12.0)
+                    .size(tokens.small())
                     .strong()
                     .color(tokens.text),
             );
-            if ui.small_button("Open").clicked() {
+            if components::button(ui, tokens, "Open").clicked() {
                 state.show_shortcuts = true;
             }
         });
@@ -139,49 +412,50 @@ fn github(ui: &mut egui::Ui, state: &mut UiState, tokens: &Tokens) {
     components::panel(tokens).show(ui, |ui| {
         ui.label(
             RichText::new("Connected accounts")
-                .size(13.0)
+                .size(tokens.small())
                 .strong()
                 .color(tokens.text),
         );
         if state.bootstrap.accounts.is_empty() {
             ui.label(
                 RichText::new("No GitHub account connected. Demo data remains visible.")
-                    .size(11.0_f32)
+                    .size(tokens.meta())
                     .color(tokens.text_muted),
             );
         }
         for account in &state.bootstrap.accounts {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 components::status_dot(ui, tokens.success);
                 ui.label(
                     RichText::new(format!("{} · {}", account.login, account.host))
-                        .size(11.5)
+                        .size(tokens.small())
                         .color(tokens.text),
                 );
                 if let Some(at) = account.last_validated_at {
                     ui.label(
                         RichText::new(format!("verified {}", components::short_time(at)))
-                            .size(10.0)
+                            .size(tokens.micro())
                             .color(tokens.text_faint),
                     );
                 }
             });
         }
-        if ui.button("Connect account").clicked() {
-            state.account_menu = true;
+        if components::button(ui, tokens, "Connect account").clicked() {
+            state.github_token.clear();
+            state.palette_hint = "connect_github".into();
         }
         ui.label(
             RichText::new(
-                "Required scopes are documented in SETUP.md. Tokens live in the OS keychain; the app never writes them to SQLite or logs.",
+                "Use device authorization or a fine-grained PAT. Required scopes cover Metadata, Contents, Issues, Pull requests and Checks (read). Tokens live in the OS keychain and are never stored in SQLite or logs.",
             )
-            .size(10.5)
+            .size(tokens.micro())
             .color(tokens.text_faint),
         );
     });
     components::panel(tokens).show(ui, |ui| {
         ui.label(
             RichText::new("Enterprise endpoint")
-                .size(13.0)
+                .size(tokens.small())
                 .strong()
                 .color(tokens.text),
         );
@@ -194,17 +468,16 @@ fn github(ui: &mut egui::Ui, state: &mut UiState, tokens: &Tokens) {
             RichText::new(
                 "GitHub Enterprise Server uses https://HOST/api/v3 and GitHub.com uses https://api.github.com. Plain HTTP is rejected.",
             )
-            .size(10.0)
+            .size(tokens.micro())
             .color(tokens.text_faint),
         );
     });
 }
 
 fn providers(ui: &mut egui::Ui, state: &mut UiState, tokens: &Tokens) {
-    for provider in &state.bootstrap.providers {
-        let mut selected = false;
+    for provider in state.bootstrap.providers.clone() {
         components::panel(tokens).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 components::status_dot(
                     ui,
                     if provider.has_credential {
@@ -215,7 +488,7 @@ fn providers(ui: &mut egui::Ui, state: &mut UiState, tokens: &Tokens) {
                 );
                 ui.label(
                     RichText::new(&provider.display_name)
-                        .size(13.0)
+                        .size(tokens.small())
                         .strong()
                         .color(tokens.text),
                 );
@@ -223,11 +496,10 @@ fn providers(ui: &mut egui::Ui, state: &mut UiState, tokens: &Tokens) {
                 if provider.local_only {
                     components::badge(ui, tokens, "local only", tokens.success);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("Configure").clicked() {
-                        selected = true;
-                    }
-                });
+                if components::button(ui, tokens, "Configure").clicked() {
+                    state.selected_provider = Some(provider.id.clone());
+                    state.palette_hint = "provider_setup".into();
+                }
             });
             ui.label(
                 RichText::new(format!(
@@ -240,21 +512,18 @@ fn providers(ui: &mut egui::Ui, state: &mut UiState, tokens: &Tokens) {
                     },
                     provider.context_limit
                 ))
-                .size(10.5)
+                .size(tokens.micro())
                 .color(tokens.text_muted),
             );
         });
-        if selected {
-            state.selected_provider = Some(provider.id.clone());
-            state.palette_hint = "provider_setup".into();
-        }
+        ui.add_space(4.0 * tokens.scale);
     }
     components::inset(tokens).show(ui, |ui| {
         ui.label(
             RichText::new(
-                "Providers use separate documented protocols: OpenAI Responses, Anthropic Messages, Gemini generateContent, OpenAI-compatible chat completions, and Ollama chat. API keys are stored with the OS credential adapter.",
+                "Providers use separate documented protocols: OpenAI Responses, Anthropic Messages, Gemini generateContent, OpenAI-compatible chat completions, and Ollama chat. API keys are stored with the OS credential adapter. Configuring a provider does not grant external-AI permission.",
             )
-            .size(10.5)
+            .size(tokens.micro())
             .color(tokens.text_muted),
         );
     });
@@ -268,44 +537,29 @@ fn routing(
     runtime: &tokio::runtime::Handle,
     tx: &UnboundedSender<UiEvent>,
 ) {
-    let usage_service = Arc::clone(service);
-    let usage_tx = tx.clone();
-    runtime.spawn(async move {
-        if let Ok(usage) = usage_service.store.usage_summary().await {
-            let _ = usage_tx.send(UiEvent::Usage(usage));
-        }
-    });
     components::panel(tokens).show(ui, |ui| {
         ui.label(
             RichText::new("Task routing")
-                .size(13.0)
+                .size(tokens.small())
                 .strong()
                 .color(tokens.text),
         );
         ui.label(
             RichText::new(
-                "Default routing uses the deterministic local mock for review and explanation until you configure a real provider. Fallbacks are disclosed in usage records; a weaker model is never selected silently.",
+                "Default routing uses the deterministic local mock until you explicitly configure a real provider. Fallbacks are disclosed in usage records; a weaker model is never selected silently.",
             )
-            .size(10.5)
+            .size(tokens.micro())
             .color(tokens.text_muted),
         );
-        for provider in &state.bootstrap.providers {
-            components::kv(
-                ui,
-                tokens,
-                &provider.display_name,
-                if provider.enabled { "enabled" } else { "disabled" },
-            );
-        }
     });
     let mut save_routing = None;
     for policy in &mut state.routing_drafts {
         components::panel(tokens).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(&policy.task)
                         .monospace()
-                        .size(11.5)
+                        .size(tokens.micro())
                         .color(tokens.text),
                 );
                 egui::ComboBox::from_id_salt(format!("routing_{}", policy.task))
@@ -337,7 +591,7 @@ fn routing(
                         .range(0.0..=20.0)
                         .speed(0.01),
                 );
-                if ui.small_button("Save").clicked() {
+                if components::button(ui, tokens, "Save").clicked() {
                     save_routing = Some(policy.clone());
                 }
             });
@@ -350,6 +604,7 @@ fn routing(
             match service.save_routing(&policy).await {
                 Ok(()) => {
                     let _ = tx.send(UiEvent::Toast("Routing policy saved.".into()));
+                    let _ = tx.send(UiEvent::BootstrapRefreshed);
                 }
                 Err(error) => {
                     let _ = tx.send(UiEvent::Error(error.user_message()));
@@ -361,11 +616,11 @@ fn routing(
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Usage")
-                    .size(13.0)
+                    .size(tokens.small())
                     .strong()
                     .color(tokens.text),
             );
-            if ui.small_button("Refresh").clicked() {
+            if components::button(ui, tokens, "Refresh").clicked() {
                 let service = Arc::clone(service);
                 let tx = tx.clone();
                 runtime.spawn(async move {
@@ -408,7 +663,7 @@ fn review(
     components::panel(tokens).show(ui, |ui| {
         ui.label(
             RichText::new("Review pipeline")
-                .size(13.0)
+                .size(tokens.small())
                 .strong()
                 .color(tokens.text),
         );
@@ -439,7 +694,7 @@ fn review(
                 });
         });
         ui.horizontal(|ui| {
-            ui.label("Budget");
+            ui.label("Budget $");
             ui.add(
                 egui::DragValue::new(&mut policy.budget_usd)
                     .range(0.0..=10.0)
@@ -450,18 +705,19 @@ fn review(
         });
         ui.label(
             RichText::new(
-                "AI findings remain private. A guarded human review submission exists at the service boundary but is not exposed here.",
+                "Automatic reviews remain private. Publication requires separate permission and explicit confirmation from the review detail screen.",
             )
-            .size(10.5)
+            .size(tokens.micro())
             .color(tokens.warning),
         );
-        if ui.button("Save review policy").clicked() {
+        if components::primary_button(ui, tokens, "Save review policy").clicked() {
             let policy = policy.clone();
             let service = Arc::clone(service);
             let tx = tx.clone();
             runtime.spawn(async move {
                 match service.save_review_policy(&policy).await {
                     Ok(()) => {
+                        let _ = tx.send(UiEvent::Toast("Review policy saved.".into()));
                         let _ = tx.send(UiEvent::BootstrapRefreshed);
                     }
                     Err(error) => {
@@ -481,23 +737,24 @@ fn privacy(
     runtime: &tokio::runtime::Handle,
     tx: &UnboundedSender<UiEvent>,
 ) {
-    let permissions = &mut state.bootstrap.permissions;
-    let mut save = false;
+    let Some(permissions) = state.permission_draft.as_mut() else {
+        return;
+    };
     components::panel(tokens).show(ui, |ui| {
         ui.label(
             RichText::new("Permission domains")
-                .size(13.0)
+                .size(tokens.small())
                 .strong()
                 .color(tokens.text),
         );
         ui.label(
             RichText::new(
-                "These are enforced at the service boundary, not only hidden in the UI. Writes and execution are denied by default.",
+                "Enforced at the service boundary. Writes and execution are denied by default; saving shows the impact first.",
             )
-            .size(10.5)
+            .size(tokens.micro())
             .color(tokens.text_muted),
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0 * tokens.scale);
         ui.checkbox(&mut permissions.read_github, "Read GitHub data");
         ui.checkbox(
             &mut permissions.index_repository,
@@ -514,7 +771,10 @@ fn privacy(
         ui.checkbox(&mut permissions.modify_local_files, "Modify local files");
         ui.checkbox(&mut permissions.modify_github, "Modify GitHub resources");
         ui.checkbox(&mut permissions.publish_reviews, "Publish review comments");
-        ui.checkbox(&mut permissions.approve_or_merge, "Approve or merge PRs");
+        ui.checkbox(
+            &mut permissions.approve_or_merge,
+            "Approve or merge pull requests",
+        );
         ui.checkbox(
             &mut permissions.scheduled_automations,
             "Run scheduled automations",
@@ -523,34 +783,16 @@ fn privacy(
             &mut permissions.local_only,
             "Strict local-only mode (overrides external AI)",
         );
-        if ui.button("Save permissions").clicked() {
-            save = true;
-        }
     });
-    if save {
-        let policy = permissions.clone();
-        let service = Arc::clone(service);
-        let tx = tx.clone();
-        runtime.spawn(async move {
-            match service.save_permissions(&policy).await {
-                Ok(()) => {
-                    let _ = tx.send(UiEvent::Toast("Permission policy saved.".into()));
-                }
-                Err(error) => {
-                    let _ = tx.send(UiEvent::Error(error.user_message()));
-                }
-            }
-        });
-    }
     components::panel(tokens).show(ui, |ui| {
         ui.label(
             RichText::new("Permission audit")
-                .size(13.0)
+                .size(tokens.small())
                 .strong()
                 .color(tokens.text),
         );
         for permission in gitpilot_core::permissions::ALL_PERMISSIONS {
-            let allowed = permission_allowed(permissions, permission);
+            let allowed = permission_allowed(&state.bootstrap.permissions, permission);
             components::kv(
                 ui,
                 tokens,
@@ -560,15 +802,15 @@ fn privacy(
         }
         ui.label(
             RichText::new(format!(
-                "Local-only mode: {}",
-                if permissions.local_only {
+                "Current local-only mode: {}",
+                if state.bootstrap.permissions.local_only {
                     "enforced"
                 } else {
                     "off"
                 }
             ))
-            .size(10.0)
-            .color(if permissions.local_only {
+            .size(tokens.micro())
+            .color(if state.bootstrap.permissions.local_only {
                 tokens.success
             } else {
                 tokens.warning
@@ -578,17 +820,17 @@ fn privacy(
     components::panel(tokens).show(ui, |ui| {
         ui.label(
             RichText::new("Audit trail")
-                .size(13.0)
+                .size(tokens.small())
                 .strong()
                 .color(tokens.text),
         );
         if state.audit.is_empty() {
             ui.label(
                 RichText::new("No audit events loaded.")
-                    .size(10.5)
+                    .size(tokens.micro())
                     .color(tokens.text_faint),
             );
-            if ui.small_button("Load audit trail").clicked() {
+            if components::button(ui, tokens, "Load audit trail").clicked() {
                 let service = Arc::clone(service);
                 let tx = tx.clone();
                 runtime.spawn(async move {
@@ -602,7 +844,7 @@ fn privacy(
                     }
                 });
             }
-        } else if ui.small_button("Export audit metadata").clicked() {
+        } else if components::button(ui, tokens, "Export audit metadata").clicked() {
             let rows = state
                 .audit
                 .iter()
@@ -628,7 +870,7 @@ fn privacy(
             }
         }
         for event in state.audit.iter().take(20) {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 components::badge(
                     ui,
                     tokens,
@@ -642,12 +884,12 @@ fn privacy(
                 ui.label(
                     RichText::new(&event.action)
                         .monospace()
-                        .size(10.5)
+                        .size(tokens.micro())
                         .color(tokens.text),
                 );
                 ui.label(
                     RichText::new(&event.target)
-                        .size(10.0)
+                        .size(tokens.micro())
                         .color(tokens.text_faint),
                 );
             });
@@ -663,19 +905,22 @@ fn notifications(
     runtime: &tokio::runtime::Handle,
     tx: &UnboundedSender<UiEvent>,
 ) {
+    let Some(draft) = state.settings_draft.as_mut() else {
+        return;
+    };
     components::panel(tokens).show(ui, |ui| {
         ui.label(
             RichText::new("Notification policy")
-                .size(13.0)
+                .size(tokens.small())
                 .strong()
                 .color(tokens.text),
         );
         ui.checkbox(
-            &mut state.bootstrap.settings.notifications_enabled,
+            &mut draft.notifications_enabled,
             "In-app notifications enabled",
         );
         ui.checkbox(
-            &mut state.bootstrap.settings.native_notifications_enabled,
+            &mut draft.native_notifications_enabled,
             "Deliver new alerts through the operating system",
         );
         ui.label(
@@ -683,102 +928,81 @@ fn notifications(
                 "Native notification adapter: {}",
                 state.native_notification_status
             ))
-            .size(10.0)
+            .size(tokens.micro())
             .color(tokens.text_faint),
         );
         ui.checkbox(
-            &mut state.bootstrap.settings.demo_enabled,
+            &mut draft.demo_enabled,
             "Demo profile available on first launch",
-        );
-        ui.label(
-            RichText::new("People analytics visibility")
-                .size(11.0)
-                .color(tokens.text_faint),
         );
         ui.label(
             RichText::new(
                 "Contributor views are team-level by default. Optional activity counters are context, never performance scores or rankings.",
             )
-            .size(10.0)
+            .size(tokens.micro())
             .color(tokens.text_muted),
         );
         ui.checkbox(
-            &mut state.bootstrap.settings.individual_analytics_enabled,
+            &mut draft.individual_analytics_enabled,
             "Show contributor activity counters (not a performance score)",
         );
-        let mut per_repo = state
-            .bootstrap
-            .settings
-            .per_repository_notifications
-            .clone();
-        for repo in state
+        let live_repos: Vec<_> = state
             .bootstrap
             .repositories
             .iter()
             .filter(|repo| repo.origin == gitpilot_core::DataOrigin::GitHub)
-        {
-            let enabled = per_repo.entry(repo.id.clone()).or_insert(true);
+            .cloned()
+            .collect();
+        for repo in live_repos {
+            let enabled = draft
+                .per_repository_notifications
+                .entry(repo.id.clone())
+                .or_insert(true);
             ui.checkbox(enabled, format!("Notify for {}", repo.full_name));
         }
-        state.bootstrap.settings.per_repository_notifications = per_repo;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Quiet hours");
-            let mut value = state
-                .bootstrap
-                .settings
-                .quiet_hours
-                .clone()
-                .unwrap_or_default();
+            let mut value = draft.quiet_hours.clone().unwrap_or_default();
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut value)
                         .hint_text("22:00-07:00")
-                        .desired_width(130.0),
+                        .desired_width(130.0 * tokens.scale),
                 )
                 .changed()
             {
-                state.bootstrap.settings.quiet_hours =
-                    (!value.trim().is_empty()).then(|| value.trim().into());
+                draft.quiet_hours = (!value.trim().is_empty()).then(|| value.trim().into());
             }
         });
         ui.horizontal(|ui| {
             ui.label("Sync interval");
             ui.add(
-                egui::DragValue::new(&mut state.bootstrap.settings.sync_interval_minutes)
+                egui::DragValue::new(&mut draft.sync_interval_minutes)
                     .range(1..=1440)
                     .suffix(" min"),
             );
         });
-        ui.horizontal(|ui| {
-            ui.label("Hybrid retrieval");
-            ui.checkbox(
-                &mut state.bootstrap.settings.embeddings_enabled,
-                "Enable optional embedding ranking",
-            );
         ui.checkbox(
-            &mut state.bootstrap.settings.external_embeddings_approved,
+            &mut draft.embeddings_enabled,
+            "Enable optional embedding ranking",
+        );
+        ui.checkbox(
+            &mut draft.external_embeddings_approved,
             "Approve sending indexed text to a configured external embedding provider",
         );
-        });
         ui.label(
-            RichText::new(format!(
-                "Knowledge index: {}",
-                state.embedding_status
-            ))
-            .size(10.0)
-            .color(tokens.text_faint),
+            RichText::new(format!("Knowledge index: {}", state.embedding_status))
+                .size(tokens.micro())
+                .color(tokens.text_faint),
         );
         ui.label(
             RichText::new(
-                "Alerts are deduplicated by stable event key. Periodic sync uses this interval for connected live accounts. Native delivery is best-effort and requires a packaged app with OS permission; quiet hours suppress both in-app alert creation and delivery.",
+                "Alerts are deduplicated by stable event key. Periodic sync uses this interval for connected live accounts. Native delivery is best-effort and requires OS permission; quiet hours suppress alert creation and delivery.",
             )
-            .size(10.5)
+            .size(tokens.micro())
             .color(tokens.text_muted),
         );
-        if ui.button("Save notification settings").clicked() {
-            save_settings(state, service, runtime, tx);
-        }
-        if ui.button("Send test notification").clicked() {
+        if components::button(ui, tokens, "Send test notification").clicked() {
             let service = Arc::clone(service);
             let tx = tx.clone();
             runtime.spawn(async move {
@@ -797,18 +1021,14 @@ fn notifications(
     });
 }
 
-fn sandbox(
-    ui: &mut egui::Ui,
-    state: &mut UiState,
-    tokens: &Tokens,
-    service: &Arc<AppService>,
-    runtime: &tokio::runtime::Handle,
-    tx: &UnboundedSender<UiEvent>,
-) {
+fn sandbox(ui: &mut egui::Ui, state: &mut UiState, tokens: &Tokens) {
+    let Some(draft) = state.settings_draft.as_mut() else {
+        return;
+    };
     components::panel(tokens).show(ui, |ui| {
         ui.label(
             RichText::new("Local execution policy")
-                .size(13.0)
+                .size(tokens.small())
                 .strong()
                 .color(tokens.text),
         );
@@ -833,54 +1053,80 @@ fn sandbox(
             },
         );
         components::kv(ui, tokens, "Network for commands", "denied by default");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Backend");
             egui::ComboBox::from_id_salt("sandbox_backend")
-                .selected_text(&state.bootstrap.settings.sandbox_backend)
+                .selected_text(&draft.sandbox_backend)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(
-                        &mut state.bootstrap.settings.sandbox_backend,
+                        &mut draft.sandbox_backend,
                         "host".into(),
                         "Host process guard",
                     );
                     ui.selectable_value(
-                        &mut state.bootstrap.settings.sandbox_backend,
+                        &mut draft.sandbox_backend,
                         "docker".into(),
                         "Docker container",
                     );
                     ui.selectable_value(
-                        &mut state.bootstrap.settings.sandbox_backend,
+                        &mut draft.sandbox_backend,
                         "podman".into(),
                         "Podman container",
                     );
                 });
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Container image");
             ui.add(
-                egui::TextEdit::singleline(&mut state.bootstrap.settings.sandbox_image)
+                egui::TextEdit::singleline(&mut draft.sandbox_image)
                     .hint_text("rust:1.88-bookworm")
-                    .desired_width(260.0),
+                    .desired_width(240.0 * tokens.scale),
             );
         });
         ui.checkbox(
-            &mut state.bootstrap.settings.sandbox_allow_network,
+            &mut draft.sandbox_allow_network,
             "Allow network for explicitly network-enabled commands",
         );
         ui.checkbox(
-            &mut state.bootstrap.settings.sandbox_allow_file_writes,
+            &mut draft.sandbox_allow_file_writes,
             "Allow workspace writes for explicitly modifying commands",
         );
+        let allowed = draft.allowed_executables.join(", ");
         ui.label(
-            RichText::new(
-                "Host mode uses a process guard; it is not a VM boundary. Container mode runs non-root with a read-only root filesystem, dropped capabilities, no host home mount, no Docker socket, PID/CPU/memory limits and network=none unless separately allowed. The source workspace is mounted read-only unless file writes are explicitly enabled. Docker must already be running and accessible.",
-            )
-            .size(10.5)
+            RichText::new(format!(
+                "Allow-listed executables: {}",
+                if allowed.trim().is_empty() {
+                    "(none)"
+                } else {
+                    &allowed
+                }
+            ))
+            .size(tokens.micro())
             .color(tokens.text_muted),
         );
-        if ui.button("Save sandbox policy").clicked() {
-            save_settings(state, service, runtime, tx);
+        let mut executables = allowed;
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut executables)
+                    .hint_text("comma separated allow-list")
+                    .desired_width(f32::INFINITY),
+            )
+            .changed()
+        {
+            draft.allowed_executables = executables
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect();
         }
+        ui.label(
+            RichText::new(
+                "Host mode uses a process guard, not a VM boundary. Container mode runs non-root with a read-only root filesystem, dropped capabilities, no host home mount and no Docker socket, PID/CPU/memory limits and network=none unless separately allowed. Docker must already be running.",
+            )
+            .size(tokens.micro())
+            .color(tokens.text_muted),
+        );
     });
 }
 
@@ -892,24 +1138,10 @@ fn data(
     runtime: &tokio::runtime::Handle,
     tx: &UnboundedSender<UiEvent>,
 ) {
-    if ui.small_button("Check integrity").clicked() {
-        let service = Arc::clone(service);
-        let tx = tx.clone();
-        runtime.spawn(async move {
-            match service.store.integrity_check().await {
-                Ok(result) => {
-                    let _ = tx.send(UiEvent::Toast(format!("SQLite integrity: {result}")));
-                }
-                Err(error) => {
-                    let _ = tx.send(UiEvent::Error(error.user_message()));
-                }
-            }
-        });
-    }
     components::panel(tokens).show(ui, |ui| {
         ui.label(
             RichText::new("Local storage")
-                .size(13.0)
+                .size(tokens.small())
                 .strong()
                 .color(tokens.text),
         );
@@ -930,8 +1162,8 @@ fn data(
                 "unsupported platform"
             },
         );
-        ui.horizontal(|ui| {
-            if ui.button("Backup now").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if components::button(ui, tokens, "Backup now").clicked() {
                 let service = Arc::clone(service);
                 let tx = tx.clone();
                 runtime.spawn(async move {
@@ -948,21 +1180,45 @@ fn data(
                     }
                 });
             }
-            if ui.button("Delete local data").clicked() {
+            if components::button(ui, tokens, "Check integrity").clicked() {
+                let service = Arc::clone(service);
+                let tx = tx.clone();
+                runtime.spawn(async move {
+                    match service.store.integrity_check().await {
+                        Ok(result) => {
+                            let _ = tx.send(UiEvent::Toast(format!("SQLite integrity: {result}")));
+                        }
+                        Err(error) => {
+                            let _ = tx.send(UiEvent::Error(error.user_message()));
+                        }
+                    }
+                });
+            }
+            if components::button(ui, tokens, "Delete local data").clicked() {
                 state.confirmed_delete.clear();
                 state.confirm_action = Some("delete_all".into());
             }
         });
+        ui.label(
+            RichText::new(
+                "Deletion requires typing DELETE. Credentials remain in the OS keychain and must be disconnected separately; the database schema stays intact so the profile recovers cleanly on next launch.",
+            )
+            .size(tokens.micro())
+            .color(tokens.text_faint),
+        );
     });
+    let Some(draft) = state.settings_draft.as_mut() else {
+        return;
+    };
     components::panel(tokens).show(ui, |ui| {
         ui.label(
             RichText::new("Retention")
-                .size(13.0)
+                .size(tokens.small())
                 .strong()
                 .color(tokens.text),
         );
         ui.add(
-            egui::DragValue::new(&mut state.bootstrap.settings.log_retention_days)
+            egui::DragValue::new(&mut draft.log_retention_days)
                 .range(1..=365)
                 .suffix(" days"),
         );
@@ -970,12 +1226,24 @@ fn data(
             RichText::new(
                 "Large Git histories and repository blobs are not stored in SQLite. Audit/provider usage retention is configurable.",
             )
-            .size(10.5)
+            .size(tokens.micro())
             .color(tokens.text_muted),
         );
-        if ui.button("Save retention").clicked() {
-            save_settings(state, service, runtime, tx);
-        }
+    });
+    components::panel(tokens).show(ui, |ui| {
+        ui.label(
+            RichText::new("Recovery")
+                .size(tokens.small())
+                .strong()
+                .color(tokens.text),
+        );
+        ui.label(
+            RichText::new(
+                "Backups are SQLite files you can keep outside the app data directory. If configuration is corrupt, GitPilot falls back to safe defaults and this page stays accessible.",
+            )
+            .size(tokens.micro())
+            .color(tokens.text_muted),
+        );
     });
 }
 
@@ -987,7 +1255,8 @@ pub fn health(
     runtime: &tokio::runtime::Handle,
     tx: &UnboundedSender<UiEvent>,
 ) {
-    if state.health.is_empty() {
+    if !state.health_requested {
+        state.health_requested = true;
         let service = Arc::clone(service);
         let tx = tx.clone();
         runtime.spawn(async move {
@@ -1005,9 +1274,9 @@ pub fn health(
         ui,
         tokens,
         "Application health",
-        "Database integrity, credential adapter, provider state and local runtime",
+        "Database integrity, credential adapter, source coverage and local runtime",
         |ui| {
-            if ui.button("Run checks").clicked() {
+            if components::button(ui, tokens, "Run checks").clicked() {
                 let service = Arc::clone(service);
                 let tx = tx.clone();
                 runtime.spawn(async move {
@@ -1018,60 +1287,52 @@ pub fn health(
             }
         },
     );
-    for (name, value) in &state.health {
-        components::panel(tokens).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                components::status_dot(
-                    ui,
-                    if value.contains("error") || value.contains("unsupported") {
-                        tokens.warning
-                    } else {
-                        tokens.success
-                    },
-                );
-                ui.label(RichText::new(name).size(11.5).strong().color(tokens.text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(value).size(10.5).color(tokens.text_muted));
+    egui::ScrollArea::vertical()
+        .id_salt("health_scroll")
+        .show(ui, |ui| {
+            for (name, value) in &state.health {
+                components::panel(tokens).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        components::status_dot(
+                            ui,
+                            if value.contains("error") || value.contains("unsupported") {
+                                tokens.warning
+                            } else {
+                                tokens.success
+                            },
+                        );
+                        ui.label(
+                            RichText::new(name)
+                                .size(tokens.small())
+                                .strong()
+                                .color(tokens.text),
+                        );
+                        ui.label(
+                            RichText::new(value)
+                                .size(tokens.micro())
+                                .color(tokens.text_muted),
+                        );
+                    });
                 });
-            });
+                ui.add_space(4.0 * tokens.scale);
+            }
+            components::section_header(ui, tokens, "Runtime logs", None);
+            ui.label(
+                RichText::new(format!(
+                    "Logs are written below {} with credential redaction. Set RUST_LOG for verbosity.",
+                    state.bootstrap.data_dir
+                ))
+                .size(tokens.micro())
+                .color(tokens.text_muted),
+            );
+            if components::button(ui, tokens, "Back to Settings").clicked() {
+                state.screen = crate::nav::Screen::Settings;
+            }
         });
-        ui.add_space(4.0);
-    }
-    components::section_header(ui, tokens, "Runtime logs", None);
-    ui.label(
-        RichText::new(format!(
-            "Logs are written below {} with credential redaction. Set RUST_LOG for verbosity.",
-            state.bootstrap.data_dir
-        ))
-        .size(10.5)
-        .color(tokens.text_muted),
-    );
-}
-
-fn save_settings(
-    state: &UiState,
-    service: &Arc<AppService>,
-    runtime: &tokio::runtime::Handle,
-    tx: &UnboundedSender<UiEvent>,
-) {
-    let settings = state.bootstrap.settings.clone();
-    let service = Arc::clone(service);
-    let tx = tx.clone();
-    runtime.spawn(async move {
-        match service.save_settings(&settings).await {
-            Ok(()) => {
-                let _ = tx.send(UiEvent::BootstrapRefreshed);
-                let _ = tx.send(UiEvent::Toast("Settings saved.".into()));
-            }
-            Err(error) => {
-                let _ = tx.send(UiEvent::Error(error.user_message()));
-            }
-        }
-    });
 }
 
 fn permission_allowed(
-    policy: &gitpilot_core::PermissionPolicy,
+    policy: &PermissionPolicy,
     permission: gitpilot_core::permissions::Permission,
 ) -> bool {
     use gitpilot_core::permissions::Permission;

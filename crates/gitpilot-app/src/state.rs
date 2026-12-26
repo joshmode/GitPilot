@@ -1,15 +1,91 @@
 use crate::nav::Screen;
 use gitpilot_core::{
-    Account, AiExplanation, Automation, AutomationRun, Bootstrap, Commit, Contributor, Issue,
-    LocalRepository, LocalStatus, Notification, PrDetail, PrView, ProjectBrief, PullRequest,
-    Repository, ReviewPolicy, ReviewRun, SearchHit,
+    Account, AiExplanation, AppSettings, AttentionSnapshot, Automation, AutomationRun, Bootstrap,
+    Commit, Contributor, Issue, LocalRepository, LocalStatus, Notification, PrDetail, PrView,
+    ProjectBrief, PullRequest, Repository, ReviewPolicy, ReviewRun, ReviewerRecommendation,
+    SearchHit, WorkKey,
 };
+use std::collections::{BTreeSet, HashMap};
+
+/// Async slot carrying the request ID that produced its state. Callers only
+/// apply results whose ID and scope/key still match their own request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Load<T> {
+    Idle,
+    Loading(u64),
+    Ready(T),
+    Failed(String),
+}
+
+impl<T> Load<T> {
+    pub fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading(_))
+    }
+
+    pub fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+
+    pub fn failed(&self) -> Option<&str> {
+        match self {
+            Self::Failed(message) => Some(message),
+            _ => None,
+        }
+    }
+
+    pub fn ready(&self) -> Option<&T> {
+        match self {
+            Self::Ready(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn loading_id(&self) -> Option<u64> {
+        match self {
+            Self::Loading(id) => Some(*id),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum QueueTab {
+    #[default]
+    AllWork,
+    PullRequests,
+    Issues,
+}
+
+impl QueueTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AllWork => "All work",
+            Self::PullRequests => "Pull requests",
+            Self::Issues => "Issues",
+        }
+    }
+}
+
+/// Review draft identity is tied to the work item and exact head SHA. On a head
+/// change text remains recoverable under the old key while previews/anchors are
+/// invalidated.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DraftKey {
+    pub work_key: WorkKey,
+    pub head_sha: String,
+}
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum BusyState {
     Loading(String),
 }
 
+#[allow(dead_code)]
 impl BusyState {
     pub fn label(&self) -> &str {
         match self {
@@ -18,6 +94,7 @@ impl BusyState {
     }
 }
 
+#[allow(dead_code)]
 pub enum UiEvent {
     Bootstrap(Box<Bootstrap>),
     Error(String),
@@ -73,6 +150,143 @@ pub enum UiEvent {
     AiStreamDelta(String),
     DeviceFlow(Box<gitpilot_core::DeviceFlowStart>),
     DeviceFlowAuthorized(gitpilot_core::Account),
+    AttentionLoaded {
+        request_id: u64,
+        repository_id: Option<String>,
+        snapshot: Box<AttentionSnapshot>,
+    },
+    AttentionFailed {
+        request_id: u64,
+        repository_id: Option<String>,
+        message: String,
+    },
+    DetailLoaded {
+        request_id: u64,
+        key: WorkKey,
+        detail: Box<PrDetail>,
+    },
+    DetailFailed {
+        request_id: u64,
+        key: WorkKey,
+        message: String,
+    },
+    RecommendationsLoaded {
+        request_id: u64,
+        key: WorkKey,
+        rows: Vec<ReviewerRecommendation>,
+    },
+    RecommendationsFailed {
+        request_id: u64,
+        key: WorkKey,
+        message: String,
+    },
+    ExplanationFor {
+        request_id: u64,
+        pr_id: String,
+        explanation: Box<AiExplanation>,
+    },
+    IssueDetailLoaded {
+        request_id: u64,
+        key: WorkKey,
+        issue: Box<Issue>,
+    },
+    IssueDetailFailed {
+        request_id: u64,
+        key: WorkKey,
+        message: String,
+    },
+    PrListLoaded {
+        request_id: u64,
+        key: String,
+        rows: Vec<PullRequest>,
+        total: i64,
+    },
+    PrListFailed {
+        request_id: u64,
+        key: String,
+        message: String,
+    },
+    IssuesLoaded {
+        request_id: u64,
+        key: String,
+        rows: Vec<Issue>,
+    },
+    IssuesFailed {
+        request_id: u64,
+        key: String,
+        message: String,
+    },
+    IssueCreated,
+    IssueViews(Vec<gitpilot_core::SavedView>),
+    ProjectCached {
+        key: String,
+        prs: Vec<PullRequest>,
+        issues: Vec<Issue>,
+    },
+    CommitsLoaded {
+        request_id: u64,
+        key: String,
+        rows: Vec<Commit>,
+    },
+    CommitsFailed {
+        request_id: u64,
+        key: String,
+        message: String,
+    },
+    CommitDetailFor {
+        request_id: u64,
+        key: String,
+        detail: Option<Box<Commit>>,
+        files: Vec<gitpilot_core::DiffFile>,
+    },
+    AiStreamStart,
+    AiStreamFinished,
+}
+
+pub fn attention_event_matches(
+    state: &UiState,
+    request_id: u64,
+    repository_id: &Option<String>,
+) -> bool {
+    state.queue_request_id == request_id
+        && state.queue.loading_id() == Some(request_id)
+        && &state.repository_scope == repository_id
+}
+
+pub fn commits_event_matches(state: &UiState, request_id: u64, key: &str) -> bool {
+    state.commits_request_id == request_id && state.commits_request_key == key
+}
+
+pub fn commit_detail_event_matches(state: &UiState, request_id: u64, key: &str) -> bool {
+    state.commit_detail_request_id == request_id
+        && state.commit_detail_request_key == key
+        && state.selected_commit.as_deref() == Some(key)
+}
+
+pub fn list_event_matches(state: &UiState, request_id: u64, key: &str) -> bool {
+    state.list_request_id == request_id
+        && state.list_request_key == key
+        && state.list.loading_id() == Some(request_id)
+}
+
+pub fn issues_event_matches(state: &UiState, request_id: u64, key: &str) -> bool {
+    state.issues_request_id == request_id
+        && state.issues_request_key == key
+        && state.issues_list.loading_id() == Some(request_id)
+}
+
+/// A detail response is only applied when it matches the active request and
+/// selected key; late successes or errors for A are ignored after switching to B.
+pub fn detail_event_matches(state: &UiState, request_id: u64, key: &WorkKey) -> bool {
+    state.detail_request_id == request_id && state.selected_key.as_ref() == Some(key)
+}
+
+pub fn explanation_event_matches(state: &UiState, request_id: u64, pr_id: &str) -> bool {
+    state.explanation_request_id == request_id
+        && state
+            .selected_key
+            .as_ref()
+            .is_some_and(|key| key.object_id == pr_id)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +319,7 @@ pub enum DetailTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum OnboardingStep {
     Welcome,
     GitHub,
@@ -123,6 +338,7 @@ pub enum CommandPreset {
     FmtCheck,
 }
 
+#[allow(dead_code)]
 pub struct UiState {
     pub bootstrap: Bootstrap,
     pub screen: Screen,
@@ -242,6 +458,110 @@ pub struct UiState {
     pub confirm_action: Option<String>,
     pub account_menu: bool,
     pub palette_hint: String,
+    // Shell geometry and navigation
+    pub rail_override: Option<bool>,
+    pub more_tools_open: bool,
+    pub palette_search_selected: usize,
+    pub last_shortcut_filter: bool,
+    // Async slots keyed by monotonic request IDs
+    pub next_request_id: u64,
+    pub queue_request_id: u64,
+    pub queue: Load<AttentionSnapshot>,
+    pub queue_last_good: Option<AttentionSnapshot>,
+    pub queue_request_scope: Option<String>,
+    pub selected_detail: Load<Box<PrDetail>>,
+    pub detail_last_good: Option<Box<PrDetail>>,
+    pub detail_request_id: u64,
+    pub recommendations: Load<Vec<ReviewerRecommendation>>,
+    pub list: Load<Vec<PullRequest>>,
+    pub list_last_good: Vec<PullRequest>,
+    pub list_request_id: u64,
+    pub list_request_key: String,
+    pub list_key: String,
+    pub issues_list: Load<Vec<Issue>>,
+    pub issues_last_good: Vec<Issue>,
+    pub issues_request_id: u64,
+    pub issues_request_key: String,
+    pub issues_key: String,
+    pub saved_issue_views_requested: bool,
+    pub saved_views_requested: bool,
+    pub branch_overview_loading: bool,
+    pub branch_overview_loaded_for: Option<String>,
+    pub request_filter_focus: bool,
+    pub queue_tab: QueueTab,
+    pub queue_filter: Option<gitpilot_core::Group>,
+    pub queue_search: String,
+    pub selected_key: Option<WorkKey>,
+    pub detail_open: bool,
+    pub detail_tab: DetailTab,
+    pub origin_screen: Option<Screen>,
+    pub origin_queue_tab: QueueTab,
+    pub origin_queue_filter: Option<gitpilot_core::Group>,
+    pub origin_search: String,
+    pub origin_page: usize,
+    pub saved_scroll_offset: f32,
+    pub list_scroll_offset: f32,
+    pub focus_id: Option<String>,
+    pub restore_focus_id: Option<String>,
+    pub highlight_tab: Option<DetailTab>,
+    // Review drafts keyed by work item + head SHA
+    pub review_text_drafts: HashMap<DraftKey, String>,
+    pub finding_selections: HashMap<DraftKey, BTreeSet<String>>,
+    pub review_preview_key: Option<DraftKey>,
+    pub review_preview_visible: bool,
+    // Work list UI
+    pub pr_page_size: usize,
+    pub pr_saved_scope: Option<String>,
+    pub issues_search: String,
+    pub issue_composer_open: bool,
+    pub issue_composer_target: Option<String>,
+    pub issue_composer_confirm: bool,
+    pub issue_composer_error: Option<String>,
+    pub saved_issue_views: Vec<gitpilot_core::SavedView>,
+    // Project selection
+    pub selected_project_id: Option<String>,
+    pub selected_project_item: Option<String>,
+    pub project_cache_key: Option<String>,
+    pub project_cached_prs: Vec<PullRequest>,
+    pub project_cached_issues: Vec<Issue>,
+    pub milestones_requested: bool,
+    pub projects_tab: u8,
+    pub project_group_repo: Option<String>,
+    pub project_group_name: String,
+    pub project_board_view: bool,
+    pub project_repo_filter: Option<String>,
+    // Settings drafts and setup
+    pub settings_draft_json: Option<String>,
+    pub settings_dirty: bool,
+    pub setup_sync_status: Option<String>,
+    pub setup_error: Option<String>,
+    pub confirm_text: String,
+    pub explanation_request_id: u64,
+    pub issue_detail: Load<Issue>,
+    pub issue_detail_request_id: u64,
+    pub settings_draft: Option<AppSettings>,
+    pub permission_draft: Option<gitpilot_core::PermissionPolicy>,
+    pub settings_draft_tab: Option<SettingsTab>,
+    pub health_requested: bool,
+    pub setup_choice_saved: bool,
+    // Secondary tool request state
+    pub commits_request_id: u64,
+    pub commits_key: String,
+    pub commits_request_key: String,
+    pub commits_requested: bool,
+    pub commit_detail_request_id: u64,
+    pub commit_detail_request_key: String,
+    pub commit_detail_key: String,
+    pub contributors_requested: bool,
+    pub signals_requested: bool,
+    pub security_requested: bool,
+    pub embedding_requested: bool,
+    pub automations_requested: bool,
+    pub webhooks_requested: bool,
+    pub local_repos_requested: bool,
+    pub local_branches_loaded_for: Option<String>,
+    pub ai_cancel: Option<tokio_util::sync::CancellationToken>,
+    pub ai_stream_active: bool,
 }
 
 impl UiState {
@@ -369,6 +689,109 @@ impl UiState {
             confirm_action: None,
             account_menu: false,
             palette_hint: String::new(),
+            rail_override: None,
+            more_tools_open: false,
+            palette_search_selected: 0,
+            last_shortcut_filter: false,
+            next_request_id: 0,
+            queue_request_id: 0,
+            queue: Load::Idle,
+            queue_last_good: None,
+            queue_request_scope: None,
+            selected_detail: Load::Idle,
+            detail_last_good: None,
+            detail_request_id: 0,
+            recommendations: Load::Idle,
+            list: Load::Idle,
+            list_last_good: vec![],
+            list_request_id: 0,
+            list_request_key: String::new(),
+            list_key: String::new(),
+            issues_list: Load::Idle,
+            issues_last_good: vec![],
+            issues_request_id: 0,
+            issues_request_key: String::new(),
+            issues_key: String::new(),
+            saved_issue_views_requested: false,
+            saved_views_requested: false,
+            branch_overview_loading: false,
+            branch_overview_loaded_for: None,
+            request_filter_focus: false,
+            queue_tab: QueueTab::AllWork,
+            queue_filter: None,
+            queue_search: String::new(),
+            selected_key: None,
+            detail_open: false,
+            detail_tab: DetailTab::Overview,
+            origin_screen: None,
+            origin_queue_tab: QueueTab::AllWork,
+            origin_queue_filter: None,
+            origin_search: String::new(),
+            origin_page: 0,
+            saved_scroll_offset: 0.0,
+            list_scroll_offset: 0.0,
+            focus_id: None,
+            restore_focus_id: None,
+            highlight_tab: None,
+            review_text_drafts: HashMap::new(),
+            finding_selections: HashMap::new(),
+            review_preview_key: None,
+            review_preview_visible: false,
+            pr_page_size: 40,
+            pr_saved_scope: None,
+            issues_search: String::new(),
+            issue_composer_open: false,
+            issue_composer_target: None,
+            issue_composer_confirm: false,
+            issue_composer_error: None,
+            saved_issue_views: vec![],
+            selected_project_id: None,
+            selected_project_item: None,
+            project_cache_key: None,
+            project_cached_prs: vec![],
+            project_cached_issues: vec![],
+            milestones_requested: false,
+            projects_tab: 0,
+            project_group_repo: None,
+            project_group_name: String::new(),
+            project_board_view: true,
+            project_repo_filter: None,
+            settings_draft_json: None,
+            settings_dirty: false,
+            setup_sync_status: None,
+            setup_error: None,
+            confirm_text: String::new(),
+            explanation_request_id: 0,
+            issue_detail: Load::Idle,
+            issue_detail_request_id: 0,
+            settings_draft: None,
+            permission_draft: None,
+            settings_draft_tab: None,
+            health_requested: false,
+            setup_choice_saved: false,
+            commits_request_id: 0,
+            commits_key: String::new(),
+            commits_request_key: String::new(),
+            commits_requested: false,
+            commit_detail_request_id: 0,
+            commit_detail_request_key: String::new(),
+            commit_detail_key: String::new(),
+            contributors_requested: false,
+            signals_requested: false,
+            security_requested: false,
+            embedding_requested: false,
+            automations_requested: false,
+            webhooks_requested: false,
+            local_repos_requested: false,
+            local_branches_loaded_for: None,
+            ai_cancel: None,
+            ai_stream_active: false,
         }
+    }
+
+    /// Allocate a monotonic request ID. Never resets for the process lifetime.
+    pub fn next_request(&mut self) -> u64 {
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        self.next_request_id
     }
 }

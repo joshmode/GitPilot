@@ -112,6 +112,7 @@ pub struct Repository {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PrFilter {
     pub repository_id: Option<Id>,
+    pub account_id: Option<Id>,
     pub search: String,
     pub view: PrView,
     pub author: Option<String>,
@@ -879,7 +880,7 @@ pub struct RoutingPolicy {
     pub max_input_tokens: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PermissionPolicy {
     pub read_github: bool,
     pub index_repository: bool,
@@ -1047,7 +1048,7 @@ pub enum ThemeMode {
     System,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
     pub theme: ThemeMode,
     pub density: String,
@@ -1076,6 +1077,8 @@ pub struct AppSettings {
     pub individual_analytics_enabled: bool,
     #[serde(default)]
     pub onboarding_complete: bool,
+    #[serde(default)]
+    pub landing_route: Option<String>,
     #[serde(default)]
     pub embeddings_enabled: bool,
     #[serde(default)]
@@ -1108,6 +1111,7 @@ impl Default for AppSettings {
             allowed_executables: Vec::new(),
             individual_analytics_enabled: false,
             onboarding_complete: false,
+            landing_route: None,
             embeddings_enabled: false,
             embedding_provider_id: None,
             hybrid_vector_weight: default_embedding_weight(),
